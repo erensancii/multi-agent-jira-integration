@@ -1,0 +1,7 @@
+.env
+.npm-cache/
+node_modules/
+.next/
+target/
+*.tsbuildinfo
+next-env.d.ts

@@ -1,0 +1,88 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: agentcontrol
+      POSTGRES_USER: agentcontrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "agentcontrol", "-d", "agentcontrol"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  backend:
+    image: agentcontrol-backend:local
+    build: ./backend
+    environment:
+      DATABASE_URL: jdbc:postgresql://db:5432/agentcontrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      AGENTCONTROL_PASSWORD: ${AGENTCONTROL_PASSWORD:?Set AGENTCONTROL_PASSWORD in .env}
+      AGENTCONTROL_OIDC_ENABLED: ${AGENTCONTROL_OIDC_ENABLED:-false}
+      AGENTCONTROL_OIDC_ISSUER: ${AGENTCONTROL_OIDC_ISSUER:-}
+      AGENTCONTROL_OIDC_JWK_SET_URI: ${AGENTCONTROL_OIDC_JWK_SET_URI:-}
+      AGENTCONTROL_OIDC_AUDIENCE: ${AGENTCONTROL_OIDC_AUDIENCE:-}
+      AGENTCONTROL_OIDC_SCOPE: ${AGENTCONTROL_OIDC_SCOPE:-agentcontrol.api}
+      JIRA_WEBHOOK_ENABLED: ${JIRA_WEBHOOK_ENABLED:-false}
+      JIRA_WEBHOOK_ORGANIZATION_ID: ${JIRA_WEBHOOK_ORGANIZATION_ID:-}
+      JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:-}
+      JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
+      JIRA_COMMENT_ENABLED: ${JIRA_COMMENT_ENABLED:-false}
+      JIRA_COMMENT_ACCESS_TOKEN: ${JIRA_COMMENT_ACCESS_TOKEN:-}
+    depends_on:
+      db:
+        condition: service_healthy
+  worker:
+    profiles: ["mock-worker"]
+    image: agentcontrol-backend:local
+    pull_policy: never
+    environment:
+      SPRING_MAIN_WEB_APPLICATION_TYPE: none
+      DATABASE_URL: jdbc:postgresql://db:5432/agentcontrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      MOCK_WORKER_ENABLED: "true"
+    depends_on:
+      backend:
+        condition: service_started
+  kafka:
+    profiles: ["events"]
+    image: apache/kafka:4.1.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+  event-publisher:
+    profiles: ["events"]
+    image: agentcontrol-backend:local
+    pull_policy: never
+    environment:
+      SPRING_MAIN_WEB_APPLICATION_TYPE: none
+      DATABASE_URL: jdbc:postgresql://db:5432/agentcontrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TASK_OUTBOX_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      backend:
+        condition: service_started
+      kafka:
+        condition: service_started
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - backend
+volumes:
+  postgres_data:
+  kafka_data:
+

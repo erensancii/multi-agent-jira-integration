@@ -1,0 +1,17 @@
+services:
+  backend:
+    environment:
+      GITHUB_APP_ENABLED: "true"
+      GITHUB_APP_PUBLICATION_ENABLED: ${GITHUB_APP_PUBLICATION_ENABLED:-false}
+      GITHUB_APP_ORGANIZATION_ID: ${GITHUB_APP_ORGANIZATION_ID:?Set the AgentControl organization ID}
+      GITHUB_APP_LOCAL_REPOSITORY_ID: ${GITHUB_APP_LOCAL_REPOSITORY_ID:?Set the AgentControl repository ID}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:?Set the GitHub App client ID}
+      GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:?Set the GitHub App installation ID}
+      GITHUB_APP_REPOSITORY_ID: ${GITHUB_APP_REPOSITORY_ID:?Set the GitHub repository ID}
+      GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+    secrets:
+      - github_app_private_key
+
+secrets:
+  github_app_private_key:
+    file: ${GITHUB_APP_PRIVATE_KEY_FILE:?Set the path to the PKCS8 private key file}

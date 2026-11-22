@@ -1,0 +1,41 @@
+services:
+  backend:
+    environment:
+      OLLAMA_DOCUMENTATION_ENABLED: "true"
+      OLLAMA_DOCUMENTATION_MODEL: ${OLLAMA_DOCUMENTATION_MODEL:?Set the installed local model name}
+      OLLAMA_DOCUMENTATION_NETWORK: COMPOSE
+    networks:
+      - default
+      - model_private
+    depends_on:
+      documentation-model:
+        condition: service_healthy
+  documentation-model:
+    image: ${OLLAMA_IMAGE:?Set a trusted Ollama image tag or digest}
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_MODELS: /models
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    networks:
+      - model_private
+    volumes:
+      - type: bind
+        source: ${OLLAMA_MODELS_DIR:?Set the path to the preloaded Ollama models directory}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+networks:
+  model_private:
+    internal: true

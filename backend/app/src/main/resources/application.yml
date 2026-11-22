@@ -1,0 +1,58 @@
+spring:
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 3000
+        request.timeout.ms: 3000
+        delivery.timeout.ms: 5000
+  mvc:
+    problemdetails:
+      enabled: true
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/agentcontrol}
+    username: agentcontrol
+    password: ${POSTGRES_PASSWORD}
+agentcontrol:
+  oidc:
+    enabled: ${AGENTCONTROL_OIDC_ENABLED:false}
+    issuer: ${AGENTCONTROL_OIDC_ISSUER:}
+    jwk-set-uri: ${AGENTCONTROL_OIDC_JWK_SET_URI:}
+    audience: ${AGENTCONTROL_OIDC_AUDIENCE:}
+    scope: ${AGENTCONTROL_OIDC_SCOPE:agentcontrol.api}
+  documentation:
+    enabled: ${OLLAMA_DOCUMENTATION_ENABLED:false}
+    model: ${OLLAMA_DOCUMENTATION_MODEL:}
+    network: ${OLLAMA_DOCUMENTATION_NETWORK:HOST}
+  github:
+    enabled: ${GITHUB_APP_ENABLED:false}
+    publication-enabled: ${GITHUB_APP_PUBLICATION_ENABLED:false}
+    organization-id: ${GITHUB_APP_ORGANIZATION_ID:}
+    local-repository-id: ${GITHUB_APP_LOCAL_REPOSITORY_ID:}
+    client-id: ${GITHUB_APP_CLIENT_ID:}
+    private-key-file: ${GITHUB_APP_PRIVATE_KEY_FILE:}
+    installation-id: ${GITHUB_APP_INSTALLATION_ID:0}
+    repository-id: ${GITHUB_APP_REPOSITORY_ID:0}
+  outbox:
+    enabled: ${TASK_OUTBOX_ENABLED:false}
+  worker:
+    enabled: ${MOCK_WORKER_ENABLED:false}
+    fixture-isolation: ${MOCK_FIXTURE_ISOLATION:IN_PROCESS}
+    git-executable: ${AGENTCONTROL_GIT_EXECUTABLE:git}
+  jira:
+    enabled: ${JIRA_WEBHOOK_ENABLED:false}
+    organization-id: ${JIRA_WEBHOOK_ORGANIZATION_ID:}
+    secret: ${JIRA_WEBHOOK_SECRET:}
+    cloud-id: ${JIRA_CLOUD_ID:}
+    comments-enabled: ${JIRA_COMMENT_ENABLED:false}
+    comment-access-token: ${JIRA_COMMENT_ACCESS_TOKEN:}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+server:
+  error:
+    include-message: never
