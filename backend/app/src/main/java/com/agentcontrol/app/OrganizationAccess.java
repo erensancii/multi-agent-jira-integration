@@ -1,25 +1,25 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.organization.OrganizationRole;
+
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
+import com.agentcontrol.core.organization.MembershipRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
-class OrganizationAccess {
-    private final JdbcTemplate db;
+public class OrganizationAccess {
+    private final MembershipRepository memberships;
 
-    OrganizationAccess(JdbcTemplate db) {
-        this.db = db;
+    OrganizationAccess(MembershipRepository memberships) {
+        this.memberships = memberships;
     }
 
-    void require(String username, UUID organizationId, OrganizationRole.Permission permission) {
-        String role = db.queryForList("""
-                SELECT role FROM organization_member WHERE organization_id = ? AND username = ?
-                """, String.class, organizationId, username).stream().findFirst()
+    public void require(String username, UUID organizationId, OrganizationRole.Permission permission) {
+        var role = memberships.findRole(organizationId, username)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found"));
-        if (!OrganizationRole.valueOf(role).permits(permission)) {
+        if (!role.permits(permission)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "This organization role cannot perform the action");
         }
     }

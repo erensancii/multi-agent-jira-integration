@@ -1,0 +1,12 @@
+services:
+  backend:
+    environment:
+      AGENTCONTROL_GEMINI_CODE_ENABLED: "true"
+      AGENTCONTROL_GEMINI_CODE_MODEL: ${AGENTCONTROL_GEMINI_CODE_MODEL:?Set the Gemini model ID}
+      AGENTCONTROL_GEMINI_CODE_API_KEY_FILE: /run/secrets/gemini_code_api_key
+    secrets:
+      - gemini_code_api_key
+
+secrets:
+  gemini_code_api_key:
+    file: ${AGENTCONTROL_GEMINI_CODE_API_KEY_FILE:?Set the path to the Gemini API key file}

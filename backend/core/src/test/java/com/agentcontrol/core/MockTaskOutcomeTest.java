@@ -28,6 +28,7 @@ class MockTaskOutcomeTest {
         var outcome = MockTaskOutcome.evaluate(true, PolicyDecision.ALLOW, new MockAgent());
         assertEquals("COMPLETED", outcome.status().name());
         assertTrue(outcome.result().fixturePassed());
+        assertEquals(MockTaskOutcome.Checks.PASSED, outcome.result().checks());
         assertTrue(outcome.result().diff().contains("+Updated documentation"));
     }
 }

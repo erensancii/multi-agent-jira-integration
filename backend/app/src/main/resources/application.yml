@@ -15,6 +15,10 @@ spring:
     url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/agentcontrol}
     username: agentcontrol
     password: ${POSTGRES_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
 agentcontrol:
   oidc:
     enabled: ${AGENTCONTROL_OIDC_ENABLED:false}
@@ -26,7 +30,16 @@ agentcontrol:
     enabled: ${OLLAMA_DOCUMENTATION_ENABLED:false}
     model: ${OLLAMA_DOCUMENTATION_MODEL:}
     network: ${OLLAMA_DOCUMENTATION_NETWORK:HOST}
+  claude-code:
+    enabled: ${AGENTCONTROL_CLAUDE_CODE_ENABLED:false}
+    model: ${AGENTCONTROL_CLAUDE_CODE_MODEL:}
+    api-key-file: ${AGENTCONTROL_CLAUDE_CODE_API_KEY_FILE:}
   github:
+    code-source-path: ${GITHUB_APP_CODE_SOURCE_PATH:}
+    code-mirror-path: ${GITHUB_APP_CODE_MIRROR_PATH:}
+    proposal-tests-enabled: ${GITHUB_APP_PROPOSAL_TESTS_ENABLED:false}
+    auto-proposals-enabled: ${GITHUB_APP_AUTO_PROPOSALS_ENABLED:false}
+    auto-proposal-provider: ${GITHUB_APP_AUTO_PROPOSAL_PROVIDER:CLAUDE}
     enabled: ${GITHUB_APP_ENABLED:false}
     publication-enabled: ${GITHUB_APP_PUBLICATION_ENABLED:false}
     organization-id: ${GITHUB_APP_ORGANIZATION_ID:}
@@ -48,11 +61,23 @@ agentcontrol:
     cloud-id: ${JIRA_CLOUD_ID:}
     comments-enabled: ${JIRA_COMMENT_ENABLED:false}
     comment-access-token: ${JIRA_COMMENT_ACCESS_TOKEN:}
+  openai-code:
+    enabled: ${AGENTCONTROL_OPENAI_CODE_ENABLED:false}
+    model: ${AGENTCONTROL_OPENAI_CODE_MODEL:}
+    api-key-file: ${AGENTCONTROL_OPENAI_CODE_API_KEY_FILE:}
+  deepseek-code:
+    enabled: ${AGENTCONTROL_DEEPSEEK_CODE_ENABLED:false}
+    model: ${AGENTCONTROL_DEEPSEEK_CODE_MODEL:}
+    api-key-file: ${AGENTCONTROL_DEEPSEEK_CODE_API_KEY_FILE:}
+  gemini-code:
+    enabled: ${AGENTCONTROL_GEMINI_CODE_ENABLED:false}
+    model: ${AGENTCONTROL_GEMINI_CODE_MODEL:}
+    api-key-file: ${AGENTCONTROL_GEMINI_CODE_API_KEY_FILE:}
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: ${ACTUATOR_WEB_EXPOSURE:health}
 server:
   error:
     include-message: never

@@ -33,11 +33,13 @@ await request(organizations, 401, { authenticated: false });
 await request(organizations, 200);
 
 const suffix = randomUUID().slice(0, 8);
+const rejectedName = "Unexpected organization " + suffix;
 await request(organizations, [404, 405], {
   method: "POST",
   agentControlHeader: false,
-  body: { name: "Unexpected organization " + suffix },
+  body: { name: rejectedName },
 });
+assert(!(await request(organizations, 200)).some(({ name }) => name === rejectedName));
 
 const create = (path, body) => request(path, 201, { method: "POST", body });
 const update = (path, body) => request(path, 200, { method: "PUT", body });
@@ -52,7 +54,25 @@ assert.equal((await request(organizations, 200, { credentials: viewerCredentials
 await request(firstPath + "/tasks", 200, { credentials: viewerCredentials });
 await request(firstPath + "/demo", 403, { credentials: viewerCredentials, method: "POST" });
 await request(firstPath + "/audit", 403, { credentials: viewerCredentials });
+await request(firstPath + "/audit/page", 403, { credentials: viewerCredentials });
 await request(secondPath + "/tasks", 404, { credentials: viewerCredentials });
+const standards = firstPath + "/engineering-standards";
+const standard = await create(standards, { title: "Test naming", guidance: "Describe observable behavior." });
+assert.equal(standard.version, 1);
+assert.equal(standard.approved_by, "operator");
+assert.equal((await request(standards, 200, { credentials: viewerCredentials }))[0].standard_id, standard.standard_id);
+await request(standards, 403, {
+  method: "POST", credentials: viewerCredentials, body: { title: "Unexpected", guidance: "Unexpected" },
+});
+const revisionPath = standards + "/" + standard.standard_id;
+const revised = await update(revisionPath + "?expectedVersion=1", { title: "Test naming", guidance: "Describe outcomes." });
+assert.equal(revised.version, 2);
+await request(revisionPath + "?expectedVersion=1", 409, {
+  method: "PUT", body: { title: "Stale", guidance: "Stale" },
+});
+assert.deepEqual((await request(revisionPath + "/revisions", 200)).map(({ guidance }) => guidance),
+  ["Describe outcomes.", "Describe observable behavior."]);
+await request(secondPath + "/engineering-standards/" + standard.standard_id + "/revisions", 404);
 await request(firstPath + "/members/" + viewer.username, 204, {
   method: "PATCH", body: { role: "DEVELOPER" },
 });
@@ -69,9 +89,30 @@ assert(audit.some((event) => event.event_type === "MEMBER_ROLE_CHANGED" && event
 assert(audit.some((event) => event.event_type === "MEMBER_REVOKED" && event.actor === "operator"));
 assert(!(await request(secondPath + "/audit", 200)).some((event) => event.target_id === viewer.username));
 
+const pagedAudit = firstPath + "/audit/page";
+const firstAuditPage = await request(pagedAudit + "?limit=1", 200);
+assert.equal(firstAuditPage.events.length, 1);
+assert(firstAuditPage.nextCursor);
+const secondAuditPage = await request(pagedAudit + "?limit=1&cursor=" + firstAuditPage.nextCursor, 200);
+assert.equal(secondAuditPage.events.length, 1);
+assert.notEqual(firstAuditPage.events[0].eventKey, secondAuditPage.events[0].eventKey);
+const filteredAudit = await request(pagedAudit + "?eventType=MEMBER_CREATED&eventActor=operator", 200);
+assert.deepEqual(filteredAudit.events.map(({ targetId }) => targetId), [viewer.username]);
+assert.deepEqual((await request(secondPath + "/audit/page?eventType=MEMBER_CREATED", 200)).events, []);
+await request(pagedAudit + "?cursor=invalid", 400);
+await request(pagedAudit + "?limit=101", 400);
+await request(pagedAudit, 404, { credentials: viewerCredentials });
+
 await request(organizations + "/" + randomUUID() + "/tasks", 404);
 const laterAgent = await create(firstPath + "/agents", { name: "Zulu", value: "MOCK" });
-const earlierAgent = await create(firstPath + "/agents", { name: "Alpha", value: "MOCK" });
+const earlierAgent = await create(firstPath + "/agents", { name: "Alpha", value: "MOCK", maxActiveTasks: 2 });
+assert.equal(earlierAgent.max_active_tasks, 2);
+assert.equal(earlierAgent.agent_active, true);
+const agentPath = firstPath + "/agents/" + earlierAgent.id;
+assert.equal((await update(agentPath, { name: "Alpha", value: "MOCK", active: false })).agent_active, false);
+assert.equal((await update(agentPath, { name: "Alpha", value: "MOCK" })).agent_active, false);
+assert.equal((await update(agentPath, { name: "Alpha", value: "MOCK", active: true })).agent_active, true);
+assert.equal((await update(firstPath + "/agents/" + earlierAgent.id, { name: "Alpha", value: "MOCK" })).max_active_tasks, 2);
 assert.deepEqual(await request(secondPath + "/agents", 200), []);
 await request(secondPath + "/agents/" + earlierAgent.id, 404);
 await request(secondPath + "/agents/" + earlierAgent.id, 404, { method: "DELETE" });
@@ -82,6 +123,10 @@ const repository = await create(firstPath + "/repositories", {
   value: "https://example.invalid/repository",
 });
 await request(firstPath + "/repositories/" + repository.id, 204, { method: "DELETE" });
+
+const qaAgent = await create(firstPath + "/agents", { name: "Aardvark QA", value: "MOCK", agentRole: "QA" });
+assert.equal(qaAgent.agent_role, "QA");
+assert.equal((await update(firstPath + "/agents/" + qaAgent.id, { name: "Aardvark QA", value: "MOCK" })).agent_role, "QA");
 
 const blocked = await create(firstPath + "/demo");
 assert.equal(blocked.status, "BLOCKED");
@@ -126,11 +171,13 @@ const decision = (artifactSha256, status) => request(reviewsPath + "/" + review.
 });
 const mockPublicationPath = firstPath + "/tasks/" + completed.id + "/mock-publication";
 await request(mockPublicationPath + "/preview", 403, { method: "POST" });
-await create(firstPath + "/policies", { name: "CREATE_MOCK_COMMIT", value: "ALLOW" });
-await create(firstPath + "/policies", { name: "PUBLISH_MOCK_RESULT", value: "REQUIRE_APPROVAL" });
+const commitPolicy = await create(firstPath + "/policies", { name: "CREATE_MOCK_COMMIT", value: "ALLOW" });
+const simulationPolicy = await create(firstPath + "/policies", { name: "PUBLISH_MOCK_RESULT", value: "REQUIRE_APPROVAL" });
 const preview = await request(mockPublicationPath + "/preview", 200, { method: "POST" });
 assert.equal(preview.status, "PREVIEW");
 assert.equal(preview.artifact_sha256, hash);
+assert.equal(preview.commit_policy_id, commitPolicy.id);
+assert.equal(preview.commit_policy_version, 1);
 assert.match(preview.local_commit_sha, /^[a-f0-9]{40}$/);
 const patchResponse = await fetch(origin + mockPublicationPath + "/patch", {
   headers: { Authorization: authorization, "X-AgentControl": "1" },
@@ -138,19 +185,42 @@ const patchResponse = await fetch(origin + mockPublicationPath + "/patch", {
 });
 assert.equal(patchResponse.status, 200);
 assert((await patchResponse.text()).startsWith("From " + preview.local_commit_sha + " "));
-const simulationPath = mockPublicationPath + "/reviews/" + review.id + "/simulate";
-await request(simulationPath, 403, { method: "POST" });
+const selfSimulationPath = mockPublicationPath + "/reviews/" + review.id + "/simulate";
+await request(selfSimulationPath, 403, { method: "POST" });
 await decision("0".repeat(64), 409);
 await decision(hash, 204);
+await create(firstPath + "/policies", { name: "SELF_APPROVE_MOCK_RESULT", value: "DENY" });
+await request(selfSimulationPath, 403, { method: "POST" });
+const reviewer = { username: "reviewer-" + suffix, password: randomUUID(), role: "SECURITY_REVIEWER" };
+await create(firstPath + "/members", reviewer);
+const reviewerCredentials = "Basic " + Buffer.from(reviewer.username + ":" + reviewer.password).toString("base64");
+const separateReview = await request(reviewsPath, 200, { method: "POST" });
+const separateDecision = reviewsPath + "/" + separateReview.id + "/decision";
+const approve = { method: "POST", body: { artifactSha256: hash, decision: "APPROVED" } };
+await request(separateDecision, 409, approve);
+await request(separateDecision, 204, { ...approve, credentials: reviewerCredentials });
+const simulationPath = mockPublicationPath + "/reviews/" + separateReview.id + "/simulate";
 const simulation = await request(simulationPath, 200, { method: "POST" });
 assert.equal(simulation.mode, "MOCK");
 assert.equal(simulation.status, "SIMULATED");
 assert.equal(simulation.simulated_branch, "mock/" + completed.id);
 assert.equal(simulation.simulated_jira_update, false);
+assert.equal(simulation.simulation_policy_id, simulationPolicy.id);
+assert.equal(simulation.simulation_policy_version, 1);
 assert.equal((await request(simulationPath, 200, { method: "POST" })).simulated_pull_request_id,
   simulation.simulated_pull_request_id);
 await decision(hash, 409);
-assert.equal((await request(reviewsPath, 200))[0].status, "APPROVED");
+for (const [eventType, outcome] of [
+  ["ARTIFACT_REVIEW_REQUESTED", "PENDING"],
+  ["ARTIFACT_REVIEW_DECIDED", "APPROVED"],
+]) {
+  const auditPage = await request(firstPath + "/audit/page?eventType=" + eventType, 200);
+  const events = auditPage.events.filter(({ targetId }) => targetId === review.id);
+  assert.deepEqual(events.map(({ actor, outcome }) => [actor, outcome]), [["operator", outcome]]);
+  assert.deepEqual((await request(secondPath + "/audit/page?eventType=" + eventType, 200)).events, []);
+}
+const approvedReviews = await request(reviewsPath, 200);
+assert.equal(approvedReviews.find(({ id }) => id === separateReview.id).decided_by, reviewer.username);
 await request(secondPath + "/tasks/" + completed.id + "/reviews", 404);
 assert.equal(history.find((task) => task.id === blocked.id).decision, "DENY");
 

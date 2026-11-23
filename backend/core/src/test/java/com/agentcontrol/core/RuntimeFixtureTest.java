@@ -11,6 +11,19 @@ class RuntimeFixtureTest {
         assertEquals(MockTaskOutcome.Status.FAILED, outcome.status());
         assertFalse(outcome.result().fixturePassed());
         assertTrue(outcome.result().diff().endsWith("+No change"));
+        assertEquals(MockTaskOutcome.Checks.QA_FAILED, outcome.result().checks());
+    }
+
+    @Test
+    void rejectsNoncanonicalFormattingAndRedactsControlCharacters() {
+        var review = MockTaskOutcome.evaluate(true, PolicyDecision.ALLOW, input -> "Updated documentation ");
+        assertEquals(MockTaskOutcome.Checks.REVIEW_FAILED, review.result().checks());
+        assertEquals(MockTaskOutcome.Status.FAILED, review.status());
+
+        var security = MockTaskOutcome.evaluate(true, PolicyDecision.ALLOW, input -> "Updated documentation\t");
+        assertEquals(MockTaskOutcome.Checks.SECURITY_FAILED, security.result().checks());
+        assertEquals(MockTaskOutcome.Status.FAILED, security.status());
+        assertTrue(security.result().diff().endsWith("+[redacted]"));
     }
 
     @Test

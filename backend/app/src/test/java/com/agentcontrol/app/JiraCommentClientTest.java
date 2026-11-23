@@ -1,6 +1,7 @@
 package com.agentcontrol.app;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -33,5 +34,15 @@ class JiraCommentClientTest {
     @Test
     void preventsIssueMetadataFromChangingTheRequestPath() {
         assertThrows(IllegalArgumentException.class, () -> client.request("../10107", UUID.randomUUID(), null));
+    }
+    @Test
+    void preservesCreationWhenTheProviderOmitsAUsableCommentId() {
+        for (String body : List.of("not JSON", "{}", "{\"id\":\"not-numeric\"}")) {
+            var jira = new JiraCommentClient(new ObjectMapper(), UUID.randomUUID(), "fixture-token",
+                    request -> new JiraCommentClient.Reply(201, body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            var delivery = jira.post("10002", UUID.randomUUID(), null);
+            assertEquals(JiraCommentClient.Result.POSTED, delivery.status());
+            assertNull(delivery.commentId());
+        }
     }
 }

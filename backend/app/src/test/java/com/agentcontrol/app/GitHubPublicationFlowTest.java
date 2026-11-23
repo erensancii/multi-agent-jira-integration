@@ -34,23 +34,21 @@ class GitHubPublicationFlowTest {
     private static GitHubAppJwt jwt;
 
     @BeforeAll
-    static void generateSigningKey() throws Exception {
-        var generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        jwt = new GitHubAppJwt(JSON, "publication-test-app", generator.generateKeyPair().getPrivate());
+    static void generateSigningKey() {
+        jwt = signingKey();
+    }
+
+    private static GitHubAppJwt signingKey() {
+        return assertDoesNotThrow(() -> {
+            var generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return new GitHubAppJwt(JSON, "publication-test-app", generator.generateKeyPair().getPrivate());
+        });
     }
 
     @Test
     void publishesOnlyTheApprovedFileThroughTheVerifiedCommitAndDraftBranch() throws Exception {
-        var requests = providerReads(BASE);
-        requests.addAll(commitRequests());
-        String branch = "agentcontrol-readme-" + PROPOSAL;
-        String ref = "refs/heads/" + branch;
-        requests.add(post(REPO + "/git/refs", Map.of("ref", ref, "sha", COMMIT),
-                Map.of("ref", ref, "object", Map.of("sha", COMMIT))));
-        requests.add(post(REPO + "/pulls", Map.of("head", branch, "base", "main", "draft", true,
-                "title", "docs: add README project summary", "body", "AgentControl reviewed README proposal " + PROPOSAL),
-                Map.of("number", 42, "draft", true, "head", Map.of("sha", COMMIT))));
+        var requests = successfulRequests(PROPOSAL, CONTENT);
         var history = new ArrayList<GitHubReadClient.Progress>();
 
         client(requests).publish(URL, proposal(), history::add);
@@ -73,7 +71,7 @@ class GitHubPublicationFlowTest {
     @Test
     void failedApprovalRecheckStopsBeforeCreatingTheBranch() {
         var requests = providerReads(BASE);
-        requests.addAll(commitRequests());
+        requests.addAll(commitRequests(CONTENT));
         assertThrows(IllegalStateException.class, () -> client(requests).publish(URL, proposal(), checkpoint -> {
             if ("COMMIT_CREATED".equals(checkpoint.status())) throw new IllegalStateException("Approval revoked");
         }));
@@ -131,6 +129,66 @@ class GitHubPublicationFlowTest {
                 "base", Map.of("ref", "main", "repo", repository));
     }
 
+    @Test
+    void readsNestedSourceFromTheVerifiedCommitWithReadOnlyCredentials() throws Exception {
+        var requests = sourceRequests();
+        byte[] bytes = "class Greeting {}\n".getBytes(StandardCharsets.UTF_8);
+        String hash = GitHubTextBlob.gitHash(bytes);
+        requests.add(get(REPO + "/git/trees/" + NEW_TREE, Map.of("sha", NEW_TREE, "tree",
+                List.of(Map.of("path", "Greeting.java", "type", "blob", "mode", "100644", "sha", hash)))));
+        requests.add(get(REPO + "/git/blobs/" + hash, Map.of("sha", hash, "size", bytes.length,
+                "encoding", "base64", "content", java.util.Base64.getEncoder().encodeToString(bytes))));
+        var source = client(requests).sourceFile(URL, "src/Greeting.java");
+        assertEquals(BASE, source.head().sha());
+        assertEquals(hash, source.blobSha());
+        assertEquals(new String(bytes, StandardCharsets.UTF_8), source.content());
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void rejectsSymbolicLinksAndUnexpectedPathComponents() {
+        var requests = sourceRequests();
+        requests.add(get(REPO + "/git/trees/" + NEW_TREE, Map.of("sha", NEW_TREE, "tree",
+                List.of(Map.of("path", "Greeting.java", "type", "blob", "mode", "120000", "sha", COMMIT)))));
+        var github = client(requests);
+        assertThrows(IllegalArgumentException.class, () -> github.sourceFile(URL, "src/../Greeting.java"));
+        assertThrows(java.io.IOException.class, () -> github.sourceFile(URL, "src/Greeting.java"));
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void rereadsTheSavedCommitDirectlyWithoutUsingCurrentBranchHead() throws Exception {
+        var requests = sourceRequests();
+        var token = requests.removeFirst();
+        var metadata = requests.removeFirst();
+        requests.removeFirst();
+        requests.addFirst(get(REPO + "/git/commits/" + BASE,
+                Map.of("sha", BASE, "tree", Map.of("sha", BASE_TREE))));
+        requests.addFirst(metadata);
+        requests.addFirst(token);
+        byte[] bytes = "class Greeting {}\n".getBytes(StandardCharsets.UTF_8);
+        String hash = GitHubTextBlob.gitHash(bytes);
+        requests.add(get(REPO + "/git/trees/" + NEW_TREE, Map.of("sha", NEW_TREE, "tree",
+                List.of(Map.of("path", "Greeting.java", "type", "blob", "mode", "100644", "sha", hash)))));
+        requests.add(get(REPO + "/git/blobs/" + hash, Map.of("sha", hash, "size", bytes.length,
+                "encoding", "base64", "content", java.util.Base64.getEncoder().encodeToString(bytes))));
+        var result = client(requests).sourceFileAtCommit(URL, "src/Greeting.java", BASE, "main");
+        assertEquals(BASE, result.head().sha());
+        assertEquals(hash, result.blobSha());
+        assertTrue(requests.isEmpty());
+    }
+
+    private static ArrayDeque<Step> sourceRequests() {
+        var requests = providerReads(BASE);
+        requests.removeFirst();
+        requests.addFirst(post("/app/installations/81/access_tokens",
+                Map.of("repository_ids", List.of(527), "permissions", Map.of("contents", "read")),
+                Map.of("token", "fixture-installation-token")));
+        requests.add(get(REPO + "/git/trees/" + BASE_TREE, Map.of("sha", BASE_TREE, "tree",
+                List.of(Map.of("path", "src", "type", "tree", "mode", "040000", "sha", NEW_TREE)))));
+        return requests;
+    }
+
     private static GitHubReadClient.Publication proposal() {
         return new GitHubReadClient.Publication(PROPOSAL, "example/project", "main", BASE, CONTENT);
     }
@@ -146,10 +204,87 @@ class GitHubPublicationFlowTest {
         return requests;
     }
 
-    private static List<Step> commitRequests() {
-        String hash = GitHubTextBlob.gitHash(CONTENT.getBytes(StandardCharsets.UTF_8));
+    static GitHubReadClient fixtureClient(UUID proposalId, String content) {
+        return client(successfulRequests(proposalId, content), signingKey());
+    }
+
+    private static ArrayDeque<Step> successfulRequests(UUID proposalId, String content) {
+        var requests = providerReads(BASE);
+        requests.addAll(commitRequests(content));
+        String branch = "agentcontrol-readme-" + proposalId;
+        String ref = "refs/heads/" + branch;
+        requests.add(post(REPO + "/git/refs", Map.of("ref", ref, "sha", COMMIT),
+                Map.of("ref", ref, "object", Map.of("sha", COMMIT))));
+        requests.add(post(REPO + "/pulls", Map.of("head", branch, "base", "main", "draft", true,
+                "title", "docs: add README project summary", "body", "AgentControl reviewed README proposal " + proposalId),
+                Map.of("number", 42, "draft", true, "head", Map.of("sha", COMMIT))));
+        return requests;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"draft", "wrong-target", "commit-only"})
+    void validatesTheCreatedCodeDraftBeforeConfirmingPublication(String mode) throws Exception {
+        boolean commitOnly = mode.equals("commit-only");
+        boolean matchingTarget = !mode.equals("wrong-target");
+        String path = "Greeting.java";
+        String original = "class Greeting {}\n";
+        String replacement = "class Greeting { int version = 2; }\n";
+        var requests = providerReads(BASE);
+        if (commitOnly) {
+            requests.removeFirst();
+            requests.addFirst(post("/app/installations/81/access_tokens",
+                    Map.of("repository_ids", List.of(527), "permissions", Map.of("contents", "write")),
+                    Map.of("token", "fixture-installation-token")));
+        }
+        String originalBlob = addCodeBlobRead(requests, BASE_TREE, path, original);
+        requests.add(post(REPO + "/git/trees", Map.of("base_tree", BASE_TREE, "tree",
+                        List.of(Map.of("path", path, "mode", "100644", "type", "blob", "content", replacement))),
+                Map.of("sha", NEW_TREE)));
+        addCodeBlobRead(requests, NEW_TREE, path, replacement);
+        String title = "Apply reviewed code proposal";
+        requests.add(post(REPO + "/git/commits", Map.of("message", title, "tree", NEW_TREE, "parents", List.of(BASE)),
+                Map.of("sha", COMMIT, "tree", Map.of("sha", NEW_TREE), "parents", List.of(Map.of("sha", BASE)))));
+        String branch = "agentcontrol-code-" + PROPOSAL;
+        String ref = "refs/heads/" + branch;
+        requests.add(post(REPO + "/git/refs", Map.of("ref", ref, "sha", COMMIT),
+                Map.of("ref", ref, "object", Map.of("sha", COMMIT))));
+        if (!commitOnly) requests.add(post(REPO + "/pulls", Map.of("head", branch, "base", "main", "draft", true,
+                        "title", title, "body", "AgentControl reviewed code proposal " + PROPOSAL),
+                Map.of("number", 43, "state", "open", "draft", true,
+                        "head", Map.of("sha", COMMIT, "ref", branch, "repo", Map.of("id", 527)),
+                        "base", Map.of("ref", matchingTarget ? "main" : "wrong", "repo", Map.of("id", 527)))));
+        var history = new java.util.ArrayList<GitHubReadClient.Progress>();
+        var github = client(requests);
+        var proposal = new GitHubReadClient.Publication(PROPOSAL, "example/project", "main", BASE, replacement);
+        if (commitOnly) {
+            github.publishCode(URL, proposal, path, originalBlob, true, history::add);
+            assertEquals("BRANCH_CREATED", history.getLast().status());
+            assertNull(history.getLast().pullRequest());
+        } else if (matchingTarget) {
+            github.publishCode(URL, proposal, path, originalBlob, history::add);
+            assertEquals("https://github.com/example/project/pull/43", history.getLast().pullRequest());
+        } else {
+            assertThrows(java.io.IOException.class,
+                    () -> github.publishCode(URL, proposal, path, originalBlob, history::add));
+            assertEquals("BRANCH_CREATED", history.getLast().status());
+        }
+        assertTrue(requests.isEmpty());
+    }
+
+    private static String addCodeBlobRead(ArrayDeque<Step> requests, String tree, String path, String content) {
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        String hash = GitHubTextBlob.gitHash(bytes);
+        requests.add(get(REPO + "/git/trees/" + tree, Map.of("sha", tree, "tree",
+                List.of(Map.of("path", path, "type", "blob", "mode", "100644", "sha", hash)))));
+        requests.add(get(REPO + "/git/blobs/" + hash, Map.of("sha", hash, "size", bytes.length,
+                "encoding", "base64", "content", java.util.Base64.getEncoder().encodeToString(bytes))));
+        return hash;
+    }
+
+    private static List<Step> commitRequests(String content) {
+        String hash = GitHubTextBlob.gitHash(content.getBytes(StandardCharsets.UTF_8));
         return List.of(post(REPO + "/git/trees", Map.of("base_tree", BASE_TREE, "tree",
-                        List.of(Map.of("path", "README.md", "mode", "100644", "type", "blob", "content", CONTENT))),
+                        List.of(Map.of("path", "README.md", "mode", "100644", "type", "blob", "content", content))),
                         Map.of("sha", NEW_TREE, "tree",
                                 List.of(Map.of("path", "README.md", "mode", "100644", "type", "blob", "sha", hash)))),
                 post(REPO + "/git/commits", Map.of("message", "docs: add README project summary",
@@ -158,7 +293,11 @@ class GitHubPublicationFlowTest {
     }
 
     private static GitHubReadClient client(ArrayDeque<Step> requests) {
-        return new GitHubReadClient(JSON, jwt, 81, 527, request -> {
+        return client(requests, jwt);
+    }
+
+    private static GitHubReadClient client(ArrayDeque<Step> requests, GitHubAppJwt signingKey) {
+        return new GitHubReadClient(JSON, signingKey, 81, 527, request -> {
             var expected = requests.pollFirst();
             assertNotNull(expected, () -> "Unexpected outgoing request: " + request.uri());
             assertEquals(expected.method(), request.method());
@@ -168,7 +307,7 @@ class GitHubPublicationFlowTest {
         });
     }
 
-    private static JsonNode requestBody(HttpRequest request) {
+    static JsonNode requestBody(HttpRequest request) {
         var body = new CompletableFuture<byte[]>();
         request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<>() {
             private final ByteArrayOutputStream output = new ByteArrayOutputStream();

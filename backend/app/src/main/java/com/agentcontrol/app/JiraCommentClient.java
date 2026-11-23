@@ -12,31 +12,47 @@ import java.util.Map;
 import java.util.UUID;
 
 final class JiraCommentClient {
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-            .followRedirects(HttpClient.Redirect.NEVER).build();
+    private final Sender sender;
     private final ObjectMapper json;
     private final UUID cloudId;
     private final String accessToken;
 
     JiraCommentClient(ObjectMapper json, UUID cloudId, String accessToken) {
+        this(json, cloudId, accessToken, httpSender());
+    }
+
+    JiraCommentClient(ObjectMapper json, UUID cloudId, String accessToken, Sender sender) {
         if (accessToken.isBlank()) throw new IllegalArgumentException("Set JIRA_COMMENT_ACCESS_TOKEN");
         this.json = json;
         this.cloudId = cloudId;
         this.accessToken = accessToken;
+        this.sender = sender;
     }
 
-    Result post(String issueId, UUID taskId, String pullRequest) {
+    Delivery post(String issueId, UUID taskId, String pullRequest) {
         try {
-            int status = BoundedHttp.send(client, request(issueId, taskId, pullRequest), 64 * 1024).statusCode();
-            if (status == 201) return Result.POSTED;
-            if (status >= 400 && status < 500) return Result.REJECTED;
+            var reply = sender.send(request(issueId, taskId, pullRequest));
+            if (reply.status() == 201) return new Delivery(Result.POSTED, commentId(reply.body()));
+            if (reply.status() >= 400 && reply.status() < 500) return new Delivery(Result.REJECTED, null);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (IOException failure) {
             // A timeout or connection failure can occur after Jira commits the comment.
         }
-        return Result.UNCERTAIN;
+        return new Delivery(Result.UNCERTAIN, null);
     }
+
+    private String commentId(byte[] body) {
+        try {
+            var document = json.readTree(body);
+            String id = document == null ? "" : document.path("id").asText("");
+            return id.matches("[0-9]{1,64}") ? id : null;
+        } catch (IOException invalid) {
+            // Jira already confirmed creation. An unreadable body does not make the POST retryable.
+            return null;
+        }
+    }
+
 
     HttpRequest request(String issueId, UUID taskId, String pullRequest) throws JsonProcessingException {
         if (!issueId.matches("[0-9]{1,64}")) throw new IllegalArgumentException("Expected a numeric Jira issue ID");
@@ -65,6 +81,24 @@ final class JiraCommentClient {
                 Map.of("type", "text", "text", "Open GitHub draft pull request",
                         "marks", List.of(Map.of("type", "link", "attrs", Map.of("href", pullRequest)))));
     }
+
+    private static Sender httpSender() {
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        return request -> {
+            var response = BoundedHttp.send(client, request, 64 * 1024);
+            return new Reply(response.statusCode(), response.body());
+        };
+    }
+
+    @FunctionalInterface
+    interface Sender {
+        Reply send(HttpRequest request) throws IOException, InterruptedException;
+    }
+
+
+    record Reply(int status, byte[] body) {}
+    record Delivery(Result status, String commentId) {}
 
     enum Result { POSTED, REJECTED, UNCERTAIN }
 }

@@ -9,10 +9,14 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class DockerFixtureRuntime implements AgentRuntime {
     static final String IMAGE = "agentcontrol-fixture:local";
     private static final int OUTPUT_LIMIT = 4096;
+    private static final int CONTAINER_TIMEOUT_SECONDS = 30;
+    private static final Logger LOG = LoggerFactory.getLogger(DockerFixtureRuntime.class);
 
     @Override
     public String proposeText(String original) {
@@ -31,26 +35,34 @@ final class DockerFixtureRuntime implements AgentRuntime {
                 }
             });
             Thread.startVirtualThread(output);
-            if (!process.waitFor(8, TimeUnit.SECONDS) || process.exitValue() != 0) {
-                throw new SandboxFailure();
+            if (!process.waitFor(CONTAINER_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw failure(name, "Docker CLI timed out");
+            }
+            if (process.exitValue() != 0) {
+                throw failure(name, "Docker CLI exited with code " + process.exitValue());
             }
             byte[] bytes = output.get(1, TimeUnit.SECONDS);
             if (bytes.length > OUTPUT_LIMIT) {
-                throw new SandboxFailure();
+                throw failure(name, "Fixture output exceeded the limit");
             }
             succeeded = true;
             return new String(bytes, StandardCharsets.UTF_8).replaceFirst("\\r?\\n$", "");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new SandboxFailure();
+            throw failure(name, "Fixture execution was interrupted");
         } catch (IOException | ExecutionException | TimeoutException failed) {
-            throw new SandboxFailure();
+            throw failure(name, "Fixture execution failed with " + failed.getClass().getSimpleName());
         } finally {
             if (!succeeded && process != null) {
                 if (process.isAlive()) process.destroyForcibly();
                 removeContainer(name);
             }
         }
+    }
+
+    private static SandboxFailure failure(String name, String reason) {
+        LOG.warn("Fixture container {} failed: {}", name, reason);
+        return new SandboxFailure();
     }
 
     static List<String> command(String name) {

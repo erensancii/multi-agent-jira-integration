@@ -1,0 +1,48 @@
+services:
+  backend:
+    environment:
+      ACTUATOR_WEB_EXPOSURE: health,prometheus
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+    secrets:
+      - source: agentcontrol_scrape_password
+        target: agentcontrol.metrics.password
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - agentcontrol_scrape_password
+    depends_on:
+      backend:
+        condition: service_healthy
+  grafana:
+    image: grafana/grafana:13.2.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    secrets:
+      - grafana_admin_password
+    depends_on:
+      - prometheus
+
+secrets:
+  agentcontrol_scrape_password:
+    file: ${AGENTCONTROL_SCRAPE_PASSWORD_FILE:?Set the path to the metrics password file}
+  grafana_admin_password:
+    file: ${GRAFANA_ADMIN_PASSWORD_FILE:?Set the path to the Grafana admin password file}
+
+volumes:
+  prometheus_data:
+  grafana_data:

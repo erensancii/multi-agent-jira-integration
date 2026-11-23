@@ -1,0 +1,12 @@
+services:
+  backend:
+    environment:
+      AGENTCONTROL_DEEPSEEK_CODE_ENABLED: "true"
+      AGENTCONTROL_DEEPSEEK_CODE_MODEL: ${AGENTCONTROL_DEEPSEEK_CODE_MODEL:?Set the DeepSeek model ID}
+      AGENTCONTROL_DEEPSEEK_CODE_API_KEY_FILE: /run/secrets/deepseek_code_api_key
+    secrets:
+      - deepseek_code_api_key
+
+secrets:
+  deepseek_code_api_key:
+    file: ${AGENTCONTROL_DEEPSEEK_CODE_API_KEY_FILE:?Set the path to the DeepSeek API key file}

@@ -1,0 +1,12 @@
+services:
+  backend:
+    environment:
+      AGENTCONTROL_OPENAI_CODE_ENABLED: "true"
+      AGENTCONTROL_OPENAI_CODE_MODEL: ${AGENTCONTROL_OPENAI_CODE_MODEL:?Set the OpenAI model ID}
+      AGENTCONTROL_OPENAI_CODE_API_KEY_FILE: /run/secrets/openai_code_api_key
+    secrets:
+      - openai_code_api_key
+
+secrets:
+  openai_code_api_key:
+    file: ${AGENTCONTROL_OPENAI_CODE_API_KEY_FILE:?Set the path to the OpenAI API key file}

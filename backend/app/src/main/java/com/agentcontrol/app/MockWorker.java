@@ -9,6 +9,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 @EnableScheduling
 @ConditionalOnProperty(name = "agentcontrol.worker.enabled", havingValue = "true")
 class MockWorker {
+    static final String AUDIT_ACTOR = "system:mock-worker";
+
     private final JiraTaskAssignment assignment;
     private final MockTaskExecution execution;
 

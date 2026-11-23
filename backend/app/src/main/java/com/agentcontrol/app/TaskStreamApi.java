@@ -41,7 +41,7 @@ class TaskStreamApi {
                 """, UUID.class, username, organizationId, taskId).isEmpty()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Jira task not found");
         }
-        return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).cacheControl(CacheControl.noStore())
+        return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).cacheControl(CacheControl.noStore().noTransform())
                 .header("X-Accel-Buffering", "no")
                 .body(output -> streaming.stream(organizationId, taskId, username, cursor, output));
     }

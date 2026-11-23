@@ -19,6 +19,7 @@ services:
       DATABASE_URL: jdbc:postgresql://db:5432/agentcontrol
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       AGENTCONTROL_PASSWORD: ${AGENTCONTROL_PASSWORD:?Set AGENTCONTROL_PASSWORD in .env}
+      ACTUATOR_WEB_EXPOSURE: ${ACTUATOR_WEB_EXPOSURE:-health}
       AGENTCONTROL_OIDC_ENABLED: ${AGENTCONTROL_OIDC_ENABLED:-false}
       AGENTCONTROL_OIDC_ISSUER: ${AGENTCONTROL_OIDC_ISSUER:-}
       AGENTCONTROL_OIDC_JWK_SET_URI: ${AGENTCONTROL_OIDC_JWK_SET_URI:-}
@@ -30,6 +31,12 @@ services:
       JIRA_CLOUD_ID: ${JIRA_CLOUD_ID:-}
       JIRA_COMMENT_ENABLED: ${JIRA_COMMENT_ENABLED:-false}
       JIRA_COMMENT_ACCESS_TOKEN: ${JIRA_COMMENT_ACCESS_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8080/actuator/health"]
+      interval: 3s
+      timeout: 3s
+      start_period: 30s
+      retries: 10
     depends_on:
       db:
         condition: service_healthy
@@ -44,7 +51,7 @@ services:
       MOCK_WORKER_ENABLED: "true"
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
   kafka:
     profiles: ["events"]
     image: apache/kafka:4.1.2
@@ -59,6 +66,12 @@ services:
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_LOG_DIRS: /var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 8s
+      start_period: 30s
+      retries: 8
     volumes:
       - kafka_data:/var/lib/kafka/data
   event-publisher:
@@ -73,15 +86,22 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
   frontend:
     build: ./frontend
     ports:
       - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health', { signal: AbortSignal.timeout(2000) }).then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })"]
+      interval: 3s
+      timeout: 3s
+      start_period: 15s
+      retries: 10
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 volumes:
   postgres_data:
   kafka_data:

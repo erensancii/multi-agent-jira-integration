@@ -1,64 +1,87 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.app.task.persistence.TaskExecutionWrites;
 import com.agentcontrol.core.AgentRuntime;
 import com.agentcontrol.core.ExecutionArtifact;
 import com.agentcontrol.core.MockAgent;
 import com.agentcontrol.core.MockTaskOutcome;
+import com.agentcontrol.core.MockTaskOutcome.ReviewStage;
 import com.agentcontrol.core.PolicyDecision;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Service;
 
-@Service
-class FixtureExecution {
-    private final JdbcTemplate db;
+
+public class FixtureExecution {
+    private final TaskExecutionWrites writes;
     private final AgentRuntime runtime;
     private final IsolationMode isolation;
 
-    FixtureExecution(JdbcTemplate db, @Value("${agentcontrol.worker.fixture-isolation}") IsolationMode isolation) {
-        this.db = db;
-        this.isolation = isolation;
-        this.runtime = isolation == IsolationMode.DOCKER ? new DockerFixtureRuntime() : new MockAgent();
+    FixtureExecution(TaskExecutionWrites writes, IsolationMode isolation) {
+        this(writes, isolation, isolation == IsolationMode.DOCKER ? new DockerFixtureRuntime() : new MockAgent());
     }
 
-    Run run(boolean allowed, PolicyDecision decision) {
+    FixtureExecution(TaskExecutionWrites writes, IsolationMode isolation, AgentRuntime runtime) {
+        this.writes = writes;
+        this.isolation = isolation;
+        this.runtime = runtime;
+    }
+
+
+    public Run run(boolean allowed, PolicyDecision decision) {
+        return run(allowed, decision, Map.of());
+    }
+
+    Run run(boolean allowed, PolicyDecision decision, Map<ReviewStage, Reviewer> reviewers) {
+        var reviews = new ArrayList<Review>();
         long start = System.nanoTime();
         MockTaskOutcome outcome;
         try {
-            outcome = MockTaskOutcome.evaluate(allowed, decision, runtime);
+            outcome = MockTaskOutcome.evaluate(allowed, decision, runtime, (stage, content) -> {
+                var reviewer = reviewers.get(stage);
+                if (reviewer == null) return stage.passes(content);
+
+                boolean passed = reviewer.review(stage, content);
+                reviews.add(new Review(stage, reviewer, passed));
+                return passed;
+            });
         } catch (DockerFixtureRuntime.SandboxFailure failure) {
             outcome = new MockTaskOutcome(MockTaskOutcome.Status.FAILED, decision, null);
         }
         long duration = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         var artifact = outcome.result() == null ? null : ExecutionArtifact.fromDiff(outcome.result().diff());
-        return new Run(outcome, artifact, duration);
+        return new Run(outcome, artifact, duration, List.copyOf(reviews));
     }
 
-    void record(UUID organizationId, UUID taskId, Run run) {
-        if (run.artifact() == null) {
+    public void record(UUID organizationId, UUID taskId, Run run) {
+        var outcome = run.outcome();
+        if (outcome.status() == MockTaskOutcome.Status.BLOCKED) {
             return;
         }
-        db.update("""
-                INSERT INTO task_execution
-                    (organization_id, task_id, id, provider, status, artifact_sha256, fixture_passed, duration_ms, isolation_mode)
-                VALUES (?, ?, ?, 'MOCK', ?, ?, ?, ?, ?)
-                """, organizationId, taskId, UUID.randomUUID(), run.outcome().status().name(), run.artifact().sha256(),
-                run.outcome().result().fixturePassed(), run.durationMs(), isolation.name());
+        var result = outcome.result();
+        UUID executionId = UUID.randomUUID();
+        writes.recordExecution(organizationId, taskId, executionId, outcome.status().name(),
+                run.artifact() == null ? null : run.artifact().sha256(),
+                result != null && result.fixturePassed(), run.durationMs(), isolation.name(),
+                result == null ? null : result.checks().name(), result == null);
+        for (var review : run.reviews()) {
+            writes.recordReview(organizationId, taskId, executionId, review.stage().name(), review.stage().ordinal() + 1,
+                    review.reviewer().id(), review.reviewer().name(), review.passed());
+        }
     }
 
-    List<Map<String, Object>> list(UUID organizationId, UUID taskId) {
-        return db.queryForList("""
-                SELECT id, provider, status, artifact_sha256, fixture_passed, duration_ms, recorded_at, isolation_mode
-                FROM task_execution WHERE organization_id = ? AND task_id = ?
-                ORDER BY recorded_at DESC, id DESC LIMIT 50
-                """, organizationId, taskId);
-    }
 
     enum IsolationMode { IN_PROCESS, DOCKER }
 
-    record Run(MockTaskOutcome outcome, ExecutionArtifact artifact, long durationMs) {}
+    record Reviewer(UUID id, String name, ReviewStage role) {
+        boolean review(ReviewStage stage, String content) {
+            if (stage != role) throw new IllegalArgumentException("Reviewer role does not match stage");
+            return role.passes(content);
+        }
+    }
+
+    record Review(ReviewStage stage, Reviewer reviewer, boolean passed) {}
+    public record Run(MockTaskOutcome outcome, ExecutionArtifact artifact, long durationMs, List<Review> reviews) {}
 }

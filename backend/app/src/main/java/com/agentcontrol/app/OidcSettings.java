@@ -20,7 +20,7 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 @Configuration
 @ConditionalOnWebApplication
 @ConditionalOnProperty(name = "agentcontrol.oidc.enabled", havingValue = "true")
-class OidcSettings {
+public class OidcSettings {
     private final String issuer;
     private final String keys;
     private final String audience;
@@ -58,7 +58,7 @@ class OidcSettings {
         });
     }
 
-    String identity(String subject) {
+    public String identity(String subject) {
         if (!validSubject(subject)) throw new IllegalArgumentException("Invalid OIDC subject");
         String key = issuer + "\0" + subject;
         return "oidc:" + ExecutionArtifact.fromDiff(key).sha256();

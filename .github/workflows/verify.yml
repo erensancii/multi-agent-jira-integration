@@ -48,19 +48,23 @@ jobs:
       - name: Build the Docker fixture
         run: docker build -t agentcontrol-fixture:local sandbox
 
+      - name: Build the offline Maven proposal test image
+        run: docker build -f backend/Dockerfile.proposal-tests -t agentcontrol-proposal-maven:local backend
+
       - name: Verify backend with PostgreSQL and Docker tests enabled
         env:
           AGENTCONTROL_TEST_POSTGRES_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/agentcontrol_test
           AGENTCONTROL_TEST_POSTGRES_USER: agentcontrol_test
           AGENTCONTROL_TEST_POSTGRES_PASSWORD: agentcontrol-ci-database-only
           AGENTCONTROL_TEST_DOCKER: "true"
+          AGENTCONTROL_TEST_PROPOSAL_DOCKER: "true"
           AGENTCONTROL_TEST_GIT_EXECUTABLE: git
         run: mvn -B -f backend/pom.xml verify
 
       - name: Build and start the dashboard stack
         run: |
           docker compose up --build --detach --wait --wait-timeout 90
-          curl --fail --silent --show-error --retry 15 --retry-all-errors --max-time 5 http://127.0.0.1:3000/health
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/health
 
       - name: Verify the dashboard API
         run: node scripts/smoke-test.mjs
@@ -70,18 +74,28 @@ jobs:
           node --input-type=module <<'NODE'
           import { appendFileSync } from "node:fs";
           import assert from "node:assert/strict";
-          const response = await fetch("http://127.0.0.1:3000/api/organizations", {
+          const api = "http://127.0.0.1:3000/api/organizations";
+          const headers = {
+            "Authorization": "Basic " + Buffer.from("operator:" + process.env.AGENTCONTROL_PASSWORD).toString("base64"),
+            "Content-Type": "application/json",
+            "X-AgentControl": "1",
+          };
+          const response = await fetch(api, {
             method: "POST",
-            headers: {
-              "Authorization": "Basic " + Buffer.from("operator:" + process.env.AGENTCONTROL_PASSWORD).toString("base64"),
-              "Content-Type": "application/json",
-              "X-AgentControl": "1",
-            },
+            headers,
             body: JSON.stringify({ name: "Jira CI fixture" }),
           });
           assert.equal(response.status, 201);
           const { id } = await response.json();
           assert.match(id, /^[0-9a-f-]{36}$/);
+          for (const name of ["RUN_MOCK", "RUN_MOCK_HANDOFF"]) {
+            const policy = await fetch(api + "/" + id + "/policies", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ name, value: "ALLOW" }),
+            });
+            assert.equal(policy.status, 201);
+          }
           appendFileSync(process.env.GITHUB_ENV, "JIRA_WEBHOOK_ORGANIZATION_ID=" + id + "\n");
           NODE
 
@@ -90,13 +104,31 @@ jobs:
           JIRA_WEBHOOK_ENABLED: "true"
         run: |
           docker compose up --detach --wait --wait-timeout 90
-          curl --fail --silent --show-error --retry 15 --retry-all-errors --max-time 5 http://127.0.0.1:3000/health
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/health
           node scripts/jira-smoke-test.mjs
+
+      - name: Verify automatic Jira assignment, mock publication and Kafka delivery
+        env:
+          JIRA_WEBHOOK_ENABLED: "true"
+        run: |
+          docker compose --profile mock-worker --profile events up --detach --wait --wait-timeout 120
+          timeout 150 bash -c '
+            until docker compose --profile mock-worker logs --no-color worker | grep -F "Started AgentControl" >/dev/null; do
+              sleep 2
+            done
+          '
+          result=$(node scripts/jira-smoke-test.mjs --worker --handoff --print-task-id)
+          printf '%s\n' "$result"
+          task_id=$(tail -n 1 <<< "$result")
+          docker compose --profile events exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server kafka:9092 --topic agent.task.state --from-beginning \
+            --timeout-ms 15000 --property print.key=true |
+            node scripts/kafka-smoke-test.mjs "$JIRA_WEBHOOK_ORGANIZATION_ID" "$task_id"
 
       - name: Show service logs on failure
         if: failure()
-        run: docker compose logs --no-color --tail=100
+        run: docker compose --profile mock-worker --profile events logs --no-color --tail=100
 
       - name: Stop the disposable stack
         if: always()
-        run: docker compose down --volumes
+        run: docker compose --profile mock-worker --profile events down --volumes

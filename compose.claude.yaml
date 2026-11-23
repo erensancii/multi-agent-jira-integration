@@ -1,0 +1,12 @@
+services:
+  backend:
+    environment:
+      AGENTCONTROL_CLAUDE_CODE_ENABLED: "true"
+      AGENTCONTROL_CLAUDE_CODE_MODEL: ${AGENTCONTROL_CLAUDE_CODE_MODEL:?Set the Claude model ID}
+      AGENTCONTROL_CLAUDE_CODE_API_KEY_FILE: /run/secrets/claude_code_api_key
+    secrets:
+      - claude_code_api_key
+
+secrets:
+  claude_code_api_key:
+    file: ${AGENTCONTROL_CLAUDE_CODE_API_KEY_FILE:?Set the path to the Claude API key file}

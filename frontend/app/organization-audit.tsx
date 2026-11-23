@@ -4,57 +4,85 @@ import { useEffect, useState } from "react";
 import { request } from "./api";
 
 type AuditEvent = {
+  eventKey: string;
   actor: string;
-  event_type: string;
-  target_id: string;
+  eventType: string;
+  targetId: string;
   outcome: string;
-  occurred_at: string;
+  occurredAt: string;
 };
+
+type AuditPage = { events: AuditEvent[]; nextCursor: string | null };
 
 export function OrganizationAudit({ path, authorization }: { path: string; authorization: string }) {
   const [events, setEvents] = useState<AuditEvent[]>();
-  const [filter, setFilter] = useState("");
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [query, setQuery] = useState({ eventType: "", eventActor: "", cursor: "" });
   const [error, setError] = useState("");
-  const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(true);
 
   useEffect(() => {
-    let active = true;
-    request<AuditEvent[]>(path, authorization).then((results) => {
-      if (active) setEvents(results);
-    }).catch((failure: Error) => {
-      if (active) setError(failure.message);
-    }).finally(() => {
-      if (active) setBusy(false);
-    });
-    return () => { active = false; };
-  }, [path, authorization, revision]);
+    const controller = new AbortController();
+    const params = new URLSearchParams();
+    if (query.eventType) params.set("eventType", query.eventType);
+    if (query.eventActor) params.set("eventActor", query.eventActor);
+    if (query.cursor) params.set("cursor", query.cursor);
 
-  const types = [...new Set(events?.map(({ event_type }) => event_type))].sort();
-  const visible = events?.filter(({ event_type }) => !filter || event_type === filter);
+    request<AuditPage>(path + "/page?" + params, authorization, { signal: controller.signal }).then((page) => {
+      if (controller.signal.aborted) return;
+      setEvents((previous) => query.cursor ? [...(previous ?? []), ...page.events] : page.events);
+      setNextCursor(page.nextCursor);
+    }).catch((failure: Error) => {
+      if (!controller.signal.aborted) setError(failure.message);
+    }).finally(() => {
+      if (!controller.signal.aborted) setBusy(false);
+    });
+    return () => controller.abort();
+  }, [path, authorization, query]);
+
+  function load(page: typeof query) {
+    setError("");
+    setBusy(true);
+    if (!page.cursor) {
+      setEvents(undefined);
+      setNextCursor(null);
+    }
+    setQuery(page);
+  }
 
   return <section className="entry jira-settings" aria-label="Organization audit log" aria-busy={busy}>
-    {error && <p className="error" role="alert">{error}</p>}
-    <div className="actions">
-      <button disabled={busy} onClick={() => {
-        setError("");
-        setBusy(true);
-        setRevision((previous) => previous + 1);
-      }}>Refresh audit log</button>
-      <label>Event type<select value={filter} onChange={(event) => setFilter(event.currentTarget.value)}>
-        <option value="">All events</option>
-        {types.map((type) => <option key={type} value={type}>{type.replaceAll("_", " ")}</option>)}
-      </select></label>
-    </div>
-    {visible?.length === 0 && <p className="muted">No audit events match this filter.</p>}
-    {visible?.map((event, index) => <article className="entry"
-      key={[event.occurred_at, event.target_id, event.event_type, index].join(":")}>
-      <div>
-        <strong>{event.event_type.replaceAll("_", " ")}</strong>
-        <p>{event.actor} · {event.outcome}</p>
-        <code>{event.target_id}</code>
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      load({
+        eventType: String(fields.get("eventType") ?? "").trim().toUpperCase(),
+        eventActor: String(fields.get("eventActor") ?? "").trim(),
+        cursor: "",
+      });
+    }}>
+      <label>Event type
+        <input name="eventType" maxLength={64} placeholder="MEMBER_CREATED" />
+      </label>
+      <label>Actor
+        <input name="eventActor" maxLength={120} placeholder="operator" />
+      </label>
+      <div className="actions">
+        <button disabled={busy}>Apply filters</button>
+        <button type="button" disabled={busy} onClick={() => load({ ...query, cursor: "" })}>Refresh audit log</button>
       </div>
-      <time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleString()}</time>
+    </form>
+    {error && <p className="error" role="alert">{error}</p>}
+    {events?.length === 0 && <p className="muted">No audit events match this filter.</p>}
+    {events?.map((event) => <article className="entry" key={event.eventKey}>
+      <div>
+        <strong>{event.eventType.replaceAll("_", " ")}</strong>
+        <p>{event.actor} · {event.outcome}</p>
+        <code>{event.targetId}</code>
+      </div>
+      <time dateTime={event.occurredAt}>{new Date(event.occurredAt).toLocaleString()}</time>
     </article>)}
+    {nextCursor && <button disabled={busy} onClick={() => load({ ...query, cursor: nextCursor })}>
+      Load older events
+    </button>}
   </section>;
 }

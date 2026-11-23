@@ -9,6 +9,9 @@ type MockPublication = {
   status: "NOT_STARTED" | "PREVIEW" | "SIMULATED";
   preview_id?: string;
   local_commit_sha?: string;
+  commit_policy_version?: number | null;
+  simulation_policy_version?: number | null;
+  acceptance_policy_version?: number | null;
   simulated_branch?: string;
   simulated_pull_request_id?: string;
   simulated_jira_update?: boolean;
@@ -99,6 +102,7 @@ export function ArtifactReviews({ path, authorization, canRequest, canDecide, ca
       <button disabled={busy} onClick={() => simulate("/preview")}>Create mock commit preview</button>}
     {publication?.local_commit_sha && <>
       <p>Local fixture commit <code>{publication.local_commit_sha}</code></p>
+      {publication.commit_policy_version && <p>Commit policy revision {publication.commit_policy_version}</p>}
       <button disabled={busy} onClick={downloadPatch}>Download Git patch</button>
     </>}
     {canPublish && publication?.status === "PREVIEW" && publication.local_commit_sha && approval &&
@@ -108,6 +112,8 @@ export function ArtifactReviews({ path, authorization, canRequest, canDecide, ca
     {publication?.status === "SIMULATED" && <div role="status">
       <p>Mock publication completed</p>
       <p>Simulated branch <code>{publication.simulated_branch}</code></p>
+      {publication.simulation_policy_version && <p>Simulation policy revision {publication.simulation_policy_version}</p>}
+      {publication.acceptance_policy_version && <p>Acceptance evidence policy revision {publication.acceptance_policy_version}</p>}
       <p>Simulated pull request <code>{publication.simulated_pull_request_id}</code></p>
       {publication.simulated_jira_update && <p>Jira update simulated</p>}
     </div>}

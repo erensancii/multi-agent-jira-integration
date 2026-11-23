@@ -1,0 +1,11 @@
+FROM maven:3.9-eclipse-temurin-21 AS dependencies
+WORKDIR /build
+COPY pom.xml .
+COPY core/pom.xml core/pom.xml
+COPY app/pom.xml app/pom.xml
+COPY core/src core/src
+COPY app/src app/src
+RUN mvn -B -ntp -Dmaven.repo.local=/opt/maven-cache test
+
+FROM maven:3.9-eclipse-temurin-21
+COPY --from=dependencies --chown=65534:65534 /opt/maven-cache /opt/maven-cache

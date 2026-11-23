@@ -149,6 +149,7 @@ class DocumentationPublisher {
                     AND r.id = ? AND r.status = 'APPROVED' AND r.expires_at > now()
                     AND r.automated_checks_version = ?
                     AND c.name = 'PUBLISH_GITHUB_README' AND c.value IN ('ALLOW', 'REQUIRE_APPROVAL')
+                    AND (c.value = 'ALLOW' OR (r.decided_by <> r.requested_by AND r.decided_by <> p.requested_by))
                 """, (row, index) -> {
             var artifact = VerifiedReadmeProposal.require(row.getString("source_content"), row.getString("blob_sha"),
                     row.getString("content"), row.getString("proposal_sha256"));

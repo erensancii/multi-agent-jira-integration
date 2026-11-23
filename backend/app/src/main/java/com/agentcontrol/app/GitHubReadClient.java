@@ -18,6 +18,7 @@ import java.util.regex.Pattern;
 
 final class GitHubReadClient {
     private static final Map<String, String> CONTENTS_READ = Map.of("contents", "read");
+    private static final Map<String, String> CONTENTS_WRITE = Map.of("contents", "write");
     private static final Map<String, String> PULL_REQUESTS_READ = Map.of("pull_requests", "read");
     private static final Map<String, String> PUBLISH = Map.of("contents", "write", "pull_requests", "write");
     private static final Pattern REPOSITORY = Pattern.compile("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+");
@@ -41,37 +42,81 @@ final class GitHubReadClient {
     }
 
     Head head(String configuredUrl) throws IOException, InterruptedException, GeneralSecurityException {
-        return resolve(configuredUrl, false).head();
+        return resolve(configuredUrl, CONTENTS_READ).head();
     }
 
     Source readme(String configuredUrl) throws IOException, InterruptedException, GeneralSecurityException {
-        Revision revision = resolve(configuredUrl, false);
-        String repository = "/repos/" + revision.head().repository();
-        JsonNode tree = send(request(repository + "/git/trees/" + revision.treeSha(), revision.token()).GET().build(), 200);
-        if (tree.path("truncated").asBoolean() || !tree.path("tree").isArray()
-                || !revision.treeSha().equals(tree.path("sha").asText())) {
-            throw new IOException("GitHub root tree could not be verified");
-        }
-        for (JsonNode entry : tree.path("tree")) {
-            if (!"README.md".equals(entry.path("path").asText())) continue;
-            String sha = entry.path("sha").asText();
-            if (!"blob".equals(entry.path("type").asText()) || !"100644".equals(entry.path("mode").asText())
-                    || !sha.matches("[a-f0-9]{40}")) {
-                throw new IOException("README.md is not a regular non-executable file");
-            }
-            JsonNode blob = send(request(repository + "/git/blobs/" + sha, revision.token()).GET().build(), 200);
-            return new Source(revision.head(), sha, GitHubTextBlob.read(blob, sha));
-        }
-        throw new IOException("README.md is missing from the pinned commit");
+        return sourceFile(configuredUrl, "README.md");
     }
 
-    private Revision resolve(String configuredUrl, boolean publication) throws IOException, InterruptedException, GeneralSecurityException {
-        String name = repositoryName(configuredUrl);
-        String token = installationToken(publication ? PUBLISH : CONTENTS_READ);
-        JsonNode metadata = send(request("/repos/" + name, token).GET().build(), 200);
-        if (metadata.path("id").asLong() != repositoryId || !name.equalsIgnoreCase(metadata.path("full_name").asText())) {
-            throw new IOException("Configured GitHub repository does not match the installation scope");
+    Source sourceFile(String configuredUrl, String path) throws IOException, InterruptedException, GeneralSecurityException {
+        if (!validSourcePath(path)) throw new IllegalArgumentException("Invalid GitHub source path");
+        return sourceFile(resolve(configuredUrl, CONTENTS_READ), path);
+    }
+
+    Source sourceFileAtCommit(String configuredUrl, String path, String commit, String branch)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        if (!validSourcePath(path) || commit == null || !commit.matches("[a-f0-9]{40}")) {
+            throw new IllegalArgumentException("Invalid pinned GitHub source");
         }
+        String name = repositoryName(configuredUrl);
+        String token = installationToken(CONTENTS_READ);
+        repositoryMetadata(name, token);
+        JsonNode revision = send(request("/repos/" + name + "/git/commits/" + commit, token).GET().build(), 200);
+        String tree = revision.path("tree").path("sha").asText();
+        if (!commit.equals(revision.path("sha").asText()) || !tree.matches("[a-f0-9]{40}")) {
+            throw new IOException("GitHub did not return the pinned commit and root tree");
+        }
+        return sourceFile(new Revision(new Head(name, branch, commit), tree, token), path);
+    }
+
+    private Source sourceFile(Revision revision, String path) throws IOException, InterruptedException {
+        String repository = "/repos/" + revision.head().repository();
+        String[] parts = path.split("/");
+        String treeSha = revision.treeSha();
+        for (int index = 0; index < parts.length; index++) {
+            JsonNode tree = send(request(repository + "/git/trees/" + treeSha, revision.token()).GET().build(), 200);
+            if (tree.path("truncated").asBoolean() || !tree.path("tree").isArray()
+                    || !treeSha.equals(tree.path("sha").asText())) {
+                throw new IOException("GitHub tree could not be verified");
+            }
+            JsonNode entry = treeEntry(tree.path("tree"), parts[index]);
+            String sha = entry.path("sha").asText();
+            boolean file = index == parts.length - 1;
+            if (!(file ? "blob" : "tree").equals(entry.path("type").asText())
+                    || !(file ? "100644" : "040000").equals(entry.path("mode").asText())
+                    || !sha.matches("[a-f0-9]{40}")) {
+                throw new IOException("GitHub source path is not a regular file in the pinned tree");
+            }
+            if (file) {
+                JsonNode blob = send(request(repository + "/git/blobs/" + sha, revision.token()).GET().build(), 200);
+                return new Source(revision.head(), sha, GitHubTextBlob.read(blob, sha));
+            }
+            treeSha = sha;
+        }
+        throw new IOException("Source file is missing from the pinned commit");
+    }
+
+    private static JsonNode treeEntry(JsonNode entries, String name) throws IOException {
+        JsonNode matched = null;
+        for (JsonNode entry : entries) {
+            if (!name.equals(entry.path("path").textValue())) continue;
+            if (matched != null) throw new IOException("GitHub returned duplicate tree entries");
+            matched = entry;
+        }
+        if (matched == null) throw new IOException("Source file is missing from the pinned commit");
+        return matched;
+    }
+
+    static boolean validSourcePath(String path) {
+        return path != null && path.length() <= 240
+                && path.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){0,11}");
+    }
+
+    private Revision resolve(String configuredUrl, Map<String, String> permissions) throws IOException, InterruptedException, GeneralSecurityException {
+        String name = repositoryName(configuredUrl);
+        String token = installationToken(permissions);
+        JsonNode metadata = repositoryMetadata(name, token);
         String branch = metadata.path("default_branch").asText();
         if (branch.isBlank()) throw new IOException("GitHub did not return a default branch");
         String ref = encode(branch);
@@ -82,6 +127,14 @@ final class GitHubReadClient {
             throw new IOException("GitHub did not return a commit and root tree");
         }
         return new Revision(new Head(name, branch, sha), tree, token);
+    }
+
+    private JsonNode repositoryMetadata(String name, String token) throws IOException, InterruptedException {
+        JsonNode metadata = send(request("/repos/" + name, token).GET().build(), 200);
+        if (metadata.path("id").asLong() != repositoryId || !name.equalsIgnoreCase(metadata.path("full_name").asText())) {
+            throw new IOException("Configured GitHub repository does not match the installation scope");
+        }
+        return metadata;
     }
 
     private static String repositoryName(String configuredUrl) throws IOException {
@@ -113,25 +166,52 @@ final class GitHubReadClient {
 
     void publish(String url, Publication proposal, java.util.function.Consumer<Progress> checkpoint)
             throws IOException, InterruptedException, GeneralSecurityException {
-        Revision revision = resolve(url, true);
+        publish(url, proposal, "README.md", null, publicationBranch(proposal.id()),
+                "docs: add README project summary", "AgentControl reviewed README proposal " + proposal.id(), false, checkpoint);
+    }
+
+    void publishCode(String url, Publication proposal, String path, String originalBlob,
+                     java.util.function.Consumer<Progress> checkpoint)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        publishCode(url, proposal, path, originalBlob, false, checkpoint);
+    }
+
+    void publishCode(String url, Publication proposal, String path, String originalBlob, boolean commitOnly,
+                     java.util.function.Consumer<Progress> checkpoint)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        if (!validSourcePath(path) || originalBlob == null || !originalBlob.matches("[a-f0-9]{40}")) {
+            throw new IllegalArgumentException("Invalid code publication source");
+        }
+        publish(url, proposal, path, originalBlob, codePublicationBranch(proposal.id()),
+                "Apply reviewed code proposal", "AgentControl reviewed code proposal " + proposal.id(), commitOnly, checkpoint);
+    }
+
+    private void publish(String url, Publication proposal, String path, String originalBlob,
+                         String branch, String title, String body, boolean commitOnly, java.util.function.Consumer<Progress> checkpoint)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        Revision revision = resolve(url, commitOnly ? CONTENTS_WRITE : PUBLISH);
         Head head = revision.head();
         if (!head.repository().equalsIgnoreCase(proposal.repository()) || !head.branch().equals(proposal.baseBranch())
                 || !head.sha().equals(proposal.baseCommit())) {
             throw new StaleBase();
         }
-        String branch = publicationBranch(proposal.id());
         if (branch.equalsIgnoreCase(head.branch())) throw new StaleBase();
+        if (originalBlob != null && !originalBlob.equals(sourceFile(revision, path).blobSha())) throw new StaleBase();
         String repositoryPath = "/repos/" + head.repository();
         checkpoint.accept(new Progress("PREPARING", null, null));
         var createdTree = post(repositoryPath + "/git/trees", revision.token(), Map.of(
                 "base_tree", revision.treeSha(),
-                "tree", List.of(Map.of("path", "README.md", "mode", "100644", "type", "blob",
+                "tree", List.of(Map.of("path", path, "mode", "100644", "type", "blob",
                         "content", proposal.content()))));
         String tree = createdSha(createdTree);
         String blob = GitHubTextBlob.gitHash(proposal.content().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        verifyPublishedReadme(createdTree, blob);
+        if (originalBlob == null) {
+            verifyPublishedReadme(createdTree, blob);
+        } else if (!blob.equals(sourceFile(new Revision(head, tree, revision.token()), path).blobSha())) {
+            throw new IOException("GitHub published blob did not match the approved proposal");
+        }
         var createdCommit = post(repositoryPath + "/git/commits", revision.token(), Map.of(
-                "message", "docs: add README project summary", "tree", tree, "parents", List.of(head.sha())));
+                "message", title, "tree", tree, "parents", List.of(head.sha())));
         if (!tree.equals(createdCommit.path("tree").path("sha").asText())
                 || createdCommit.path("parents").size() != 1
                 || !head.sha().equals(createdCommit.path("parents").path(0).path("sha").asText())) {
@@ -145,15 +225,23 @@ final class GitHubReadClient {
             throw new IOException("GitHub branch identity could not be verified");
         }
         checkpoint.accept(new Progress("BRANCH_CREATED", commit, null));
+        if (commitOnly) return;
         var pull = post(repositoryPath + "/pulls", revision.token(), Map.of(
                 "head", branch, "base", head.branch(), "draft", true,
-                "title", "docs: add README project summary",
-                "body", "AgentControl reviewed README proposal " + proposal.id()));
+                "title", title, "body", body));
         long number = pull.path("number").asLong();
-        if (number <= 0 || !pull.path("draft").asBoolean() || !commit.equals(pull.path("head").path("sha").asText())) {
+        if (number <= 0 || number > 999_999_999 || !pull.path("draft").asBoolean()
+                || !commit.equals(pull.path("head").path("sha").asText())) {
             throw new IOException("GitHub pull request identity could not be verified");
         }
-        checkpoint.accept(new Progress("POSTED", commit, "https://github.com/" + head.repository() + "/pull/" + number));
+        String pullUrl = "https://github.com/" + head.repository() + "/pull/" + number;
+        if (originalBlob != null) {
+            var expected = new PublishedPull(head.repository(), pullUrl, branch, head.branch(), commit);
+            if (!"DRAFT".equals(classifyPull(pull, expected, (int) number, repositoryId).status())) {
+                throw new IOException("GitHub draft pull request did not match the code publication");
+            }
+        }
+        checkpoint.accept(new Progress("POSTED", commit, pullUrl));
     }
 
     static void verifyPublishedReadme(JsonNode tree, String expectedBlob) throws IOException {
@@ -181,8 +269,18 @@ final class GitHubReadClient {
 
     Optional<ReconciledPull> reconcile(String configuredUrl, ReconciliationTarget target)
             throws IOException, InterruptedException, GeneralSecurityException {
+        return reconcile(configuredUrl, target, "agentcontrol-readme-");
+    }
+
+    Optional<ReconciledPull> reconcileCode(String configuredUrl, ReconciliationTarget target)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        return reconcile(configuredUrl, target, "agentcontrol-code-");
+    }
+
+    private Optional<ReconciledPull> reconcile(String configuredUrl, ReconciliationTarget target, String prefix)
+            throws IOException, InterruptedException, GeneralSecurityException {
         String repo = repositoryName(configuredUrl);
-        if (!repo.equalsIgnoreCase(target.repository()) || !target.branch().matches("agentcontrol-readme-[a-f0-9-]{36}")) {
+        if (!repo.equalsIgnoreCase(target.repository()) || !target.branch().matches(prefix + "[a-f0-9-]{36}")) {
             throw new IOException("Stored publication identity does not match the configured repository");
         }
         String token = installationToken(PULL_REQUESTS_READ);
@@ -235,6 +333,10 @@ final class GitHubReadClient {
 
     static String publicationBranch(java.util.UUID proposalId) {
         return "agentcontrol-readme-" + proposalId;
+    }
+
+    static String codePublicationBranch(java.util.UUID proposalId) {
+        return "agentcontrol-code-" + proposalId;
     }
 
     private JsonNode post(String path, String token, Map<String, ?> body) throws IOException, InterruptedException {

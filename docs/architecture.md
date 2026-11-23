@@ -6,14 +6,13 @@ Next.js calls a Spring Boot modular monolith over REST. PostgreSQL stores author
 
 ## 2. Backend layout
 
-- `backend/core` contains policy decisions and deterministic mock execution in plain Java.
-- `backend/app` contains Spring HTTP, authentication, tenant authorization, transactional persistence and Flyway migrations.
-- Planned worker, GitHub, Jira and sandbox adapters depend on application contracts. Domain logic has no dependency on providers.
+- `backend/core` contains organization and task domain types, policy decisions and deterministic mock execution in plain Java.
+- `backend/app` contains Spring HTTP, authentication, tenant authorization, transactional persistence and Flyway migrations. The organization directory, configuration and audit routes, Jira intake and mappings, agent repository grants, and task reads, demo and review workflows have feature packages. Some publication and execution services still live in the root application package.
+- Organization membership, local accounts, configuration records and task reads use JPA entities and Spring Data repositories. The organization configuration application service enforces access, validates changes and owns the transaction for each change and its audit event. The repository locks the affected row on update and delete. PostgreSQL still records policy revisions through its existing trigger. Task lifecycle and agent grant persistence use PostgreSQL statements for conditional writes and locking. Grant routes live in `agent.web`, permission operations in `agent.application`, and grant queries in `agent.persistence`.
 
 ## 3. Frontend layout
 
-- `frontend/app` contains the App Router dashboard and its stylesheet.
-- Future task, approval, policy and administration routes share authenticated API access and tenant context.
+- `frontend/app/(workspace)` contains the dashboard, section routes and individual task pages. The workspace layout provides shared navigation and tenant context. The task and configuration modules own their screens and data loading.
 
 ## 4. Entity relationships
 
@@ -46,7 +45,7 @@ Use tenant ID in cross-entity foreign keys and access predicates. Enforce unique
 | GET /api/organizations/{orgId}/jira-mappings | List project-to-repository mappings |
 | PUT, DELETE /api/organizations/{orgId}/jira-mappings/{projectKey} | Manage a project mapping and queue waiting issues on PUT |
 | GET /api/organizations/{orgId}/repository-agent-grants | List repository grants |
-| PUT, DELETE /api/organizations/{orgId}/repositories/{repositoryId}/agent-grants/{agentId} | Manage a mock agent's repository grant |
+| PUT, PATCH, DELETE /api/organizations/{orgId}/repositories/{repositoryId}/agent-grants/{agentId} | Create a grant, change source and fixture permissions, or revoke a grant |
 | POST /api/organizations/{orgId}/tasks/{id}/assign | Assign the first eligible mock agent to a Jira task |
 | POST /api/organizations/{orgId}/tasks/{id}/cancel | Cancel a queued or assigned Jira task |
 | GET /api/organizations/{orgId}/tasks/{id}/events | List persisted state transitions |

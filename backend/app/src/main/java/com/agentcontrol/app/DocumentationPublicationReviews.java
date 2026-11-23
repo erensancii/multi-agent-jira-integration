@@ -19,7 +19,7 @@ class DocumentationPublicationReviews {
 
     List<Map<String, Object>> list(Proposal proposal) {
         return db.queryForList("""
-                SELECT id, base_commit_sha, proposal_sha256, policy_version, status, requested_by, requested_at,
+                SELECT r.id, r.base_commit_sha, r.proposal_sha256, r.policy_version, r.status, r.requested_by, r.requested_at,
                        expires_at, decided_by, decided_at, revision_note, expires_at <= now() AS expired,
                        automated_checks_at, automated_checks_version,
                        COALESCE(automated_checks_version = ?, false) AS automated_checks_current,
@@ -27,10 +27,16 @@ class DocumentationPublicationReviews {
                            WHERE c.organization_id = r.organization_id AND c.id = r.policy_id
                                AND c.kind = 'policies' AND c.name = 'PUBLISH_GITHUB_README'
                                AND c.policy_version = r.policy_version
-                               AND c.value IN ('ALLOW', 'REQUIRE_APPROVAL')) AS policy_current
+                               AND c.value IN ('ALLOW', 'REQUIRE_APPROVAL')) AS policy_current,
+                       (r.status <> 'APPROVED' OR v.decision <> 'REQUIRE_APPROVAL'
+                           OR (r.decided_by <> r.requested_by AND r.decided_by <> p.requested_by)) AS reviewer_eligible
                 FROM documentation_publication_review r
-                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND proposal_id = ?
-                ORDER BY requested_at DESC, id DESC LIMIT 50
+                JOIN documentation_proposal p ON (p.organization_id, p.task_id, p.snapshot_id, p.id) =
+                    (r.organization_id, r.task_id, r.snapshot_id, r.proposal_id)
+                JOIN policy_revision v ON (v.organization_id, v.policy_id, v.version) =
+                    (r.organization_id, r.policy_id, r.policy_version)
+                WHERE r.organization_id = ? AND r.task_id = ? AND r.snapshot_id = ? AND r.proposal_id = ?
+                ORDER BY r.requested_at DESC, r.id DESC LIMIT 50
                 """, VerifiedReadmeProposal.REVIEW_VERSION, proposal.organizationId(), proposal.taskId(),
                 proposal.snapshotId(), proposal.proposalId());
     }
@@ -53,9 +59,11 @@ class DocumentationPublicationReviews {
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND proposal_id = ?
                     AND status IN ('PENDING', 'APPROVED') AND expires_at > now()
                     AND policy_id = ? AND policy_version = ?
+                    AND (NOT ? OR status = 'PENDING' OR (decided_by <> requested_by AND decided_by <> ?))
                 ORDER BY requested_at DESC LIMIT 1
                 """, proposal.organizationId(), proposal.taskId(), proposal.snapshotId(), proposal.proposalId(),
-                policy.get("id"), policy.get("policy_version"));
+                policy.get("id"), policy.get("policy_version"), "REQUIRE_APPROVAL".equals(policy.get("value")),
+                identity.get("proposal_author"));
         if (!open.isEmpty()) {
             var review = open.getFirst();
             db.update("""
@@ -95,16 +103,18 @@ class DocumentationPublicationReviews {
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND proposal_id = ?
                     AND id = ? AND base_commit_sha = ? AND proposal_sha256 = ? AND status = 'PENDING' AND expires_at > now()
                     AND policy_id = ? AND policy_version = ?
+                    AND (NOT ? OR (requested_by <> ? AND ? <> ?))
                 """, decision, actor, revisionNote, approved, approved, VerifiedReadmeProposal.REVIEW_VERSION,
                 proposal.organizationId(), proposal.taskId(), proposal.snapshotId(),
-                proposal.proposalId(), reviewId, baseCommit, proposalHash, policy.get("id"), policy.get("policy_version")) == 0) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Review expired, finalized, or content or policy changed");
+                proposal.proposalId(), reviewId, baseCommit, proposalHash, policy.get("id"), policy.get("policy_version"),
+                approved && "REQUIRE_APPROVAL".equals(policy.get("value")), actor, actor, identity.get("proposal_author")) == 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Review expired, finalized, content or policy changed, or requires a different reviewer");
         }
     }
 
     private Map<String, Object> policy(UUID organizationId) {
         return db.queryForList("""
-                SELECT id, policy_version FROM organization_configuration WHERE organization_id = ?
+                SELECT id, policy_version, value FROM organization_configuration WHERE organization_id = ?
                     AND kind = 'policies' AND name = 'PUBLISH_GITHUB_README'
                     AND value IN ('ALLOW', 'REQUIRE_APPROVAL') FOR SHARE
                 """, organizationId).stream().findFirst().orElseThrow(() ->
@@ -113,7 +123,8 @@ class DocumentationPublicationReviews {
 
     private Map<String, Object> lockProposal(Proposal proposal) {
         return db.queryForList("""
-                SELECT p.sha256, p.content AS proposal_content, s.commit_sha, s.blob_sha, s.content AS source_content
+                SELECT p.sha256, p.content AS proposal_content, p.requested_by AS proposal_author,
+                       s.commit_sha, s.blob_sha, s.content AS source_content
                 FROM documentation_proposal p JOIN task_source_snapshot s
                     ON (s.organization_id, s.task_id, s.id) = (p.organization_id, p.task_id, p.snapshot_id)
                 WHERE p.organization_id = ? AND p.task_id = ? AND p.snapshot_id = ? AND p.id = ?

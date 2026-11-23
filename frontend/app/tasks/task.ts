@@ -1,0 +1,32 @@
+export type Task = {
+  id: string;
+  issue_key: string;
+  issue_summary: string | null;
+  issue_description: string | null;
+  acceptance_criteria?: { id: string; text: string; status: "NOT_VERIFIED" | "PASS" | "FAIL" }[];
+  readiness_block_reason?: "NEEDS_CLARIFICATION" | "REQUIRES_REVIEW" | null;
+  readiness_policy_version?: number | null;
+  readiness?: {
+    status: "READY" | "NEEDS_CLARIFICATION" | "REQUIRES_REVIEW";
+    risk: "SENSITIVE" | "UNCLASSIFIED";
+    findings: string[];
+  };
+  status: string;
+  mode: string;
+  decision: string | null;
+  repository_id: string | null;
+  repository_name: string | null;
+  retry_of: string | null;
+  has_retry: boolean;
+  attempt_number?: number;
+  retry_limit_reached?: boolean;
+  execution_provider: string | null;
+  evaluated_policy_version: number | null;
+  handoff_policy_version?: number | null;
+  handoff_missing_roles?: string | null;
+  agent_name: string | null;
+  diff: string | null;
+  artifact_sha256: string | null;
+  fixture_passed: boolean | null;
+  priority_rank: number;
+};

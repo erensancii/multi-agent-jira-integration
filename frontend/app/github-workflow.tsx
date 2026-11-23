@@ -5,6 +5,7 @@ import { request } from "./api";
 
 type Snapshot = { id: string; repository_name: string; branch: string; commit_sha: string; captured_at: string };
 type Source = Snapshot & { content: string };
+type JiraDelivery = { status: string; policy_version?: number | null; provider_comment_id?: string | null };
 type Proposal = { id: string; model: string; sha256: string; created_at: string; revises_proposal_id: string | null };
 type ProposalContent = Proposal & { content: string };
 type Review = {
@@ -15,6 +16,7 @@ type Review = {
   status: "PENDING" | "APPROVED" | "REJECTED";
   expired: boolean;
   policy_current: boolean;
+  reviewer_eligible: boolean;
   revision_note: string | null;
   automated_checks_at: string | null;
   automated_checks_version: number | null;
@@ -44,7 +46,7 @@ export function GitHubWorkflow({ path, authorization, permissions }: {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [revisionNote, setRevisionNote] = useState<{ reviewId: string; text: string }>();
-  const [jiraDelivery, setJiraDelivery] = useState<{ path: string; status: string }>();
+  const [jiraDelivery, setJiraDelivery] = useState<JiraDelivery & { path: string }>();
 
   useEffect(() => {
     let active = true;
@@ -100,15 +102,15 @@ export function GitHubWorkflow({ path, authorization, permissions }: {
   useEffect(() => {
     if (!jiraPath) return;
     let active = true;
-    request<{ status: string }>(jiraPath, authorization).then((result) => {
-      if (active) setJiraDelivery({ path: jiraPath, status: result.status });
+    request<JiraDelivery>(jiraPath, authorization).then((result) => {
+      if (active) setJiraDelivery({ ...result, path: jiraPath });
     }).catch(() => {
       // Jira writeback is optional for published proposals.
     });
     return () => { active = false; };
   }, [jiraPath, authorization]);
   const jiraStatus = jiraDelivery?.path === jiraPath ? jiraDelivery.status : undefined;
-  const activeReview = detail?.reviews.find((review) => !review.expired && review.policy_current &&
+  const activeReview = detail?.reviews.find((review) => !review.expired && review.policy_current && review.reviewer_eligible &&
     review.base_commit_sha === source?.commit_sha && review.proposal_sha256 === detail.proposal.sha256 &&
     (review.status === "PENDING" || review.status === "APPROVED"));
 
@@ -187,6 +189,7 @@ export function GitHubWorkflow({ path, authorization, permissions }: {
         {!review.automated_checks_current && " | Automated checks required"}
         {review.revision_note && <> | {review.revision_note}</>}
         {!review.policy_current && " · Superseded policy"}
+        {!review.reviewer_eligible && " · A different reviewer is required"}
         {" · "}{new Date(review.expires_at).toLocaleString()}
       </p>)}
       <div className="actions">
@@ -253,10 +256,20 @@ export function GitHubWorkflow({ path, authorization, permissions }: {
       {detail.publication.pull_request?.startsWith("https://github.com/") &&
         <a href={detail.publication.pull_request} target="_blank" rel="noreferrer">Open draft pull request</a>}
       {jiraStatus === "NOT_STARTED" && <button disabled={busy} onClick={() => action(async () => {
-        const delivery = await request<{ status: string }>(jiraPath, authorization, { method: "POST" });
-        setJiraDelivery({ path: jiraPath, status: delivery.status });
+        const delivery = await request<JiraDelivery>(jiraPath, authorization, { method: "POST" });
+        setJiraDelivery({ ...delivery, path: jiraPath });
       })}>Post draft PR link to Jira</button>}
-      {jiraStatus && jiraStatus !== "NOT_STARTED" && <p role="status">Jira comment {jiraStatus}</p>}
+      {(jiraStatus === "SENDING" || jiraStatus === "UNCERTAIN") && <button disabled={busy}
+        onClick={() => action(async () => {
+          const delivery = await request<JiraDelivery>(jiraPath, authorization);
+          setJiraDelivery({ ...delivery, path: jiraPath });
+        })}>Refresh Jira delivery status</button>}
+      {jiraStatus === "UNCERTAIN" && <p>The comment may already be present in Jira. Check the issue before taking further action.</p>}
+      {jiraStatus && jiraStatus !== "NOT_STARTED" && <p role="status">
+        Jira comment {jiraStatus}
+        {jiraDelivery?.policy_version && " · Policy v" + jiraDelivery.policy_version}
+        {jiraDelivery?.provider_comment_id && <> · Comment <code>{jiraDelivery.provider_comment_id}</code></>}
+      </p>}
     </>}
   </section>;
 }

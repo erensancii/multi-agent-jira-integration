@@ -59,7 +59,7 @@ class MockGitCommit {
         }
     }
 
-    private static void deleteGeneratedPath(Path path) throws IOException {
+    static void deleteGeneratedPath(Path path) throws IOException {
         try {
             Files.deleteIfExists(path);
         } catch (AccessDeniedException denied) {
