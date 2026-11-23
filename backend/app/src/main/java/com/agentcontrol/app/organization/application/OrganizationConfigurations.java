@@ -3,7 +3,6 @@ package com.agentcontrol.app.organization.application;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.ADMINISTER;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 
-import com.agentcontrol.app.OrganizationAccess;
 import com.agentcontrol.app.organization.persistence.JpaOrganizationConfigurations;
 import com.agentcontrol.core.PolicyDecision;
 import java.net.URI;

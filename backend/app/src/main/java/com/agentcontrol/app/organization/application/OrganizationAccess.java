@@ -1,4 +1,4 @@
-package com.agentcontrol.app;
+package com.agentcontrol.app.organization.application;
 
 import com.agentcontrol.core.organization.OrganizationRole;
 
@@ -12,7 +12,7 @@ import org.springframework.web.server.ResponseStatusException;
 public class OrganizationAccess {
     private final MembershipRepository memberships;
 
-    OrganizationAccess(MembershipRepository memberships) {
+    public OrganizationAccess(MembershipRepository memberships) {
         this.memberships = memberships;
     }
 

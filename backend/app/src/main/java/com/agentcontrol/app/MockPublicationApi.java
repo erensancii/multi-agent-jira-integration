@@ -1,5 +1,7 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.app.organization.application.OrganizationAccess;
+
 import com.agentcontrol.app.organization.application.OrganizationAudit;
 
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.*;

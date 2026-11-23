@@ -1,6 +1,6 @@
 package com.agentcontrol.app.task.api;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.task.application.TaskQueries;
 import com.agentcontrol.core.organization.OrganizationRole.Permission;
 import com.agentcontrol.core.task.TaskMode;

@@ -2,7 +2,7 @@ package com.agentcontrol.app.organization.web;
 
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.AUDIT;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.organization.application.OrganizationAudit;
 import java.security.Principal;
 import java.util.List;

@@ -1,5 +1,7 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.app.organization.application.OrganizationAccess;
+
 import com.agentcontrol.core.DocumentationProposal;
 import com.agentcontrol.core.ExecutionArtifact;
 import com.fasterxml.jackson.databind.ObjectMapper;

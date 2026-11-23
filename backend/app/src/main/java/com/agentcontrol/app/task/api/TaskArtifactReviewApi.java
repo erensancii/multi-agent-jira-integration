@@ -4,7 +4,7 @@ import static com.agentcontrol.core.organization.OrganizationRole.Permission.PRO
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.REVIEW;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.task.application.ArtifactReviews;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;

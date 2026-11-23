@@ -2,7 +2,7 @@ package com.agentcontrol.app.task.api;
 
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.task.persistence.EngineeringTaskEntity;
 import com.agentcontrol.app.task.persistence.TaskExecutionReads;
 import com.agentcontrol.app.task.persistence.EngineeringTaskJpaRepository;

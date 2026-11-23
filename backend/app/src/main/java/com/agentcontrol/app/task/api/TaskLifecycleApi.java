@@ -1,7 +1,7 @@
 package com.agentcontrol.app.task.api;
 
 import com.agentcontrol.app.JiraTaskAssignment;
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import java.security.Principal;
 import java.util.List;
 import java.util.Map;

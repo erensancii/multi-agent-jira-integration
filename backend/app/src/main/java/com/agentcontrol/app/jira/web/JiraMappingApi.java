@@ -3,7 +3,7 @@ package com.agentcontrol.app.jira.web;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.ADMINISTER;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.jira.application.JiraIntake;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;

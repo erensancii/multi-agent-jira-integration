@@ -3,7 +3,7 @@ package com.agentcontrol.app.task.application;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.DISPATCH;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.SOURCE_READ;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.organization.application.OrganizationAudit;
 import com.agentcontrol.app.task.persistence.TaskRepositoryStore;
 import java.util.List;

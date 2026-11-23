@@ -3,7 +3,7 @@ package com.agentcontrol.app.agent.web;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.ADMINISTER;
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.organization.application.OrganizationAudit;
 import com.agentcontrol.app.agent.application.RepositoryAgentGrants;
 import jakarta.validation.Valid;

@@ -2,7 +2,7 @@ package com.agentcontrol.app.jira.web;
 
 import static com.agentcontrol.core.organization.OrganizationRole.Permission.READ;
 
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.jira.persistence.JiraIssueEntity;
 import com.agentcontrol.app.jira.persistence.JiraIssueJpaRepository;
 import java.security.Principal;

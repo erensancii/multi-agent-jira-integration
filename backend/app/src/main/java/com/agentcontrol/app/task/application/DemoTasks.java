@@ -4,7 +4,7 @@ import static com.agentcontrol.core.organization.OrganizationRole.Permission.PRO
 
 import com.agentcontrol.app.FixtureExecution;
 import com.agentcontrol.app.MockPolicies;
-import com.agentcontrol.app.OrganizationAccess;
+import com.agentcontrol.app.organization.application.OrganizationAccess;
 import com.agentcontrol.app.organization.persistence.JpaOrganizationConfigurations;
 import com.agentcontrol.app.task.persistence.EngineeringTaskJpaRepository;
 import java.util.Map;
