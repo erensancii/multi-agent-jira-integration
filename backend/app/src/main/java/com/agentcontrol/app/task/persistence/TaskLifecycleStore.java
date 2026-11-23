@@ -84,6 +84,10 @@ public class TaskLifecycleStore {
                 UPDATE engineering_task SET status = 'CANCELLED' WHERE organization_id = ? AND id = ?
                 """, organizationId, taskId);
         db.update("""
+                UPDATE jira_code_proposal_job SET status = 'CANCELLED', finished_at = now()
+                WHERE organization_id = ? AND task_id = ? AND status IN ('QUEUED', 'RUNNING')
+                """, organizationId, taskId);
+        db.update("""
                 INSERT INTO task_state_event (organization_id, task_id, sequence, status)
                 VALUES (?, ?, ?, 'CANCELLED')
                 """, organizationId, taskId, sequence);

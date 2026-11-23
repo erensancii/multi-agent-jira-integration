@@ -82,6 +82,10 @@ Failed or blocked Jira tasks can be retried by an authorized operator with **Ret
 
 Filter **Task history** by issue key or title, status and mode. The API accepts optional `search`, `status`, and `mode` parameters on `GET /api/organizations/{orgId}/tasks`. It returns the newest 50 matches. Search uses a case-insensitive substring.
 
+## Verify a published code proposal
+
+After publishing a reviewed proposal, open its **GitHub code proposals** panel and refresh the GitHub PR state. With the organization policy `READ_GITHUB_PUBLICATION=ALLOW` and repository permission **Checks: Read** on the GitHub App, select **Refresh CI for the published commit**. The equivalent API call is `POST /api/organizations/{orgId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal/{proposalId}/publication/checks` with `X-AgentControl: 1`. The summary is scoped to the published SHA and includes the refresh time. The dashboard shows a different observed PR head as `DIVERGED`. Confirm the PR head and CI result before posting the publication comment to Jira. The Jira comment includes the PR link, published SHA and most recent saved CI observation, if available.
+
 ## Mock execution evidence
 
 The agent proposes a text change through an internal runtime interface. The fixture evaluator independently checks the proposed content against the expected result. Accepted runs and failed fixture checks persist the runtime name, measured duration, check result and artifact hash. A sandbox failure before the checks records the runtime and duration with an empty artifact hash and check result. Read the evidence at `GET /api/organizations/{orgId}/tasks/{taskId}/executions`. Historical tasks can have artifacts without execution records.

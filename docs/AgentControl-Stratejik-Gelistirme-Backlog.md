@@ -84,11 +84,15 @@ GitHub yayın istemcisi tek dosyalık kod önerileri için hedef dalın güncell
 - [ ] Agent adapter arayüzü oluştur: görev başlatma, durum, log/event, iptal, devam ve sonuç alma.
 - [ ] Gerçek coding agent adaptörünü ekle. Claude, OpenAI, Gemini ve DeepSeek için şirket anahtarıyla tek dosyalık öneri üreten model API bağlantıları mevcut. Bunlar elle tetiklenir. Canlı sağlayıcı hesaplarıyla doğrulama ve otonom geliştirme oturumu açık.
 
-V68, otomatik kod önerisi için görev kuyruğunu ekler. `GITHUB_APP_AUTO_PROPOSALS_ENABLED=true` ve `GITHUB_APP_AUTO_PROPOSAL_PROVIDER` ayarlarıyla, GitHub App’e bağlı organizasyon ve deponun uygun bekleyen Jira görevleri taranır. Başlık, açıklama ve kabul kriterleri hazır olan görevler, otomatik üretim, kaynak okuma ve ilgili sağlayıcı izinleri varsa bir kez kuyruğa alınır. V69 ile işleyici görevi atomik olarak üstlenir, kaynak dosyasını GitHub’dan sabitler, sağlayıcı kotasından hak ayırır ve öneri ile iş sonucunu tek işlemde kaydeder. UI iş durumunu ve öneri bağlantısını gösterir. V70, başarısız işler için üç toplam deneme sınırı getirir. V71, uygunluğunu kaybeden bekleyen görevleri iptal eder. İnceleme, test ve yayın elle başlatılır. Canlı dış servislerle zincirin doğrulanması ve yanıt kaydedilmeden kesilen işlerin toparlanması açık.
+V68, otomatik kod önerisi için görev kuyruğunu ekler. `GITHUB_APP_AUTO_PROPOSALS_ENABLED=true` ve `GITHUB_APP_AUTO_PROPOSAL_PROVIDER` ayarlarıyla, GitHub App’e bağlı organizasyon ve deponun uygun bekleyen Jira görevleri taranır. Başlık, açıklama ve kabul kriterleri hazır olan görevler, otomatik üretim, kaynak okuma ve ilgili sağlayıcı izinleri varsa bir kez kuyruğa alınır. V69 ile işleyici görevi atomik olarak üstlenir, kaynak dosyasını GitHub’dan sabitler, sağlayıcı kotasından hak ayırır ve öneri ile iş sonucunu tek işlemde kaydeder. UI iş durumunu ve öneri bağlantısını gösterir. V70, başarısız işler için üç toplam deneme sınırı getirir. V71, uygunluğunu kaybeden bekleyen görevleri iptal eder. Worker model yanıtını kaydederken işin ve izinlerin hâlâ geçerli olduğunu tekrar denetler. İnceleme, test ve yayın elle başlatılır. V73 ile worker, on dakikayı aşan işleri uzlaştırır. Tek bir kayıtlı öneri varsa işe bağlanır. Model isteği rezerve edilmeden kesildiği bilinen iş, deneme sınırı içinde 30 saniye beklemeyle otomatik olarak tekrar kuyruğa alınır. Diğer sonuçsuz işler kesinti nedeniyle başarısız olarak kaydedilir. Rezervasyon varsa veya eski kayıtta rezervasyon bilgisi yoksa panel elle öneri üretme seçeneğini korur. Önceki deneme yeni denemenin rezervasyonunu veya sonuç kaydını değiştiremez. Jira görevi elle iptal edildiğinde bekleyen veya çalışan öneri işi aynı veritabanı işleminde iptal edilir. Sağlayıcıya gönderilmiş çağrı dönebilir, ancak öneri kaydedilmez. Aynı organizasyon ve depo için otomatik kuyruk aynı anda en fazla bir iş başlatır. V76 ile her yeni denemede model isteği için en fazla bir rezervasyon, kota güncellemesiyle aynı işlemde kaydedilir. Panel, rezervasyon yapılmadan kesilen işleri model isteğinin sonucu belirsiz olan işlerden ayırır. Canlı dış servislerle zincirin doğrulanması ve kesilen model oturumunun devam ettirilmesi açık.
 - [ ] Her çalıştırmada izole, geçici workspace oluştur; hedef branch ve commit SHA'yı kaydet.
 - [ ] Agent'ın kodu incelemesine, sınırlı dosya düzenlemesine ve izinli test komutlarını çalıştırmasına olanak sağla.
 - [ ] Gerçek diff, commit, draft PR ve Jira geri bildirimi oluştur; PR ve Jira durumlarını webhook'larla eşitle.
 - [ ] GitHub Actions check run veya mevcut CI sonuçlarını göreve bağla.
+
+V75 ile GitHub App Checks: Read izni ve READ_GITHUB_PUBLICATION politikası etkin olduğunda panel, yayınlanan commit için GitHub check run özetini yeniler. Yenileme en fazla beş sayfa ve 100 sonuç okur. Sonuçlar eksikse panel başarı göstermez. Kod önerisinin Jira geri bildirimi PR bağlantısıyla birlikte yayınlanan commit SHA değerini ve varsa son CI durumunu kontrol zamanıyla paylaşır. Canlı pilot doğrulaması açık.
+
+V74 ile kod önerisinin taslak PR durumu yenilendiğinde GitHub üzerinde gözlenen head SHA, durum ve kontrol zamanı birlikte saklanır. Panel, PR ayrıştığında yayınlanan commit ile gözlenen head SHA değerlerini gösterir.
 
 **Kabul kriterleri:**
 
@@ -144,7 +148,7 @@ V68, otomatik kod önerisi için görev kuyruğunu ekler. `GITHUB_APP_AUTO_PROPO
 
 **Amaç:** Agent'ın ürettiği kodun Jira'daki gerçek iş ihtiyacını karşılayıp karşılamadığını kanıtlamak. **Bu, önerilen ana satış özelliklerinden biridir.**
 
-**Kısmi uygulama:** Jira görev açıklamasındaki açık kabul kriterleri görev kartında `AC-1`, `AC-2` gibi görev içi kimliklerle listelenir. V48 inceleyenin metin kanıtı ve `PASS` veya `FAIL` kararını mock değişikliğin SHA-256 değerine bağlar. `REQUIRE_JIRA_ACCEPTANCE_EVIDENCE=ALLOW` etkinse mock Jira yayını her kriter için `PASS` ve mevcut yayın onayı gerektirir. CI kanıtı toplama, gerçek commit eşlemesi ve GitHub birleştirme kapısı açık.
+**Kısmi uygulama:** Jira görev açıklamasındaki açık kabul kriterleri görev kartında `AC-1`, `AC-2` gibi görev içi kimliklerle listelenir. V48 inceleyenin metin kanıtı ve `PASS` veya `FAIL` kararını mock değişikliğin SHA-256 değerine bağlar. `REQUIRE_JIRA_ACCEPTANCE_EVIDENCE=ALLOW` etkinse mock Jira yayını her kriter için `PASS` ve mevcut yayın onayı gerektirir. V80 ile aynı politika gerçek GitHub kod önerisinin yayını için de her kriterde PASS gerektirir. İnceleyici, öneri panelinde sonucu ve dayanağı kaydeder. Kanıt öneri kimliğine bağlanır ve yayın başladıktan sonra değiştirilmez. Kabul kriterine otomatik CI kanıtı bağlama ve GitHub birleştirme kapısı açık.
 
 **Yerel kanıt:** Kabul kriteri ayıklama testleri, Java ve Next.js üretim derlemeleri ve V48 ile imzalı Jira HTTP smoke testi geçti. Test, eksik ve başarısız kanıtın yayını durdurduğunu, yanlış hash’in reddedildiğini, geçerli onay ve başarılı kanıtla yayının simüle edildiğini ve yayın sonrası kanıtın değiştirilemediğini doğruladı.
 
@@ -206,6 +210,8 @@ V58, Claude’un raporladığı giriş ve çıkış token’larını çağrı re
 - [ ] Execution timeline: model çağrıları, testler, policy kararları, reviewer ve PR bağlantıları.
 - [ ] Ölçümler: PR kabul oranı, ilk denemede CI başarısı, review süresi, insan müdahalesi, yeniden çalışma oranı, kabul edilen görev başına maliyet.
 - [ ] Gerçek baseline sonrasında mühendislik zamanı tasarrufu ve ROI raporu.
+
+Temel Prometheus telemetrisi otomatik öneri işlerini duruma göre sayar. Süresi dolmuş çalışan işler ve kesinti nedeniyle başarısız kalan işler ayrı ölçülür. Claude, OpenAI, DeepSeek ve Gemini için ayrılan istek kotası sağlayıcı etiketiyle izlenir.
 
 **Kabul kriterleri:** Maliyet ve başarı metrikleri başarısız denemeleri de kapsar. İnsan incelemesi ve altyapı maliyeti hariç bırakıldığında bunun ayrımı raporda açıkça gösterilir. Maliyet limiti gerçek yürütme sırasında uygulanır, yalnızca dashboard'da gösterilmez.
 

@@ -122,6 +122,32 @@ class GitHubPublicationFlowTest {
         assertTrue(requests.isEmpty());
     }
 
+    @Test
+    void readsRepositoryScopedChecksForThePublishedCommit() throws Exception {
+        var token = post("/app/installations/81/access_tokens",
+                Map.of("repository_ids", List.of(527), "permissions", Map.of("checks", "read")),
+                Map.of("token", "fixture-installation-token"));
+        String path = REPO + "/commits/" + COMMIT + "/check-runs?per_page=20&page=";
+        var run = Map.of("id", 17, "head_sha", COMMIT, "status", "completed", "conclusion", "success");
+        var firstPage = java.util.stream.IntStream.rangeClosed(1, 20)
+                .mapToObj(id -> Map.of("id", id, "head_sha", COMMIT, "status", "completed", "conclusion", "success"))
+                .toList();
+        var failed = Map.of("id", 21, "head_sha", COMMIT, "status", "completed", "conclusion", "failure");
+        var requests = new ArrayDeque<Step>(List.of(
+                token, get(path + "1", Map.of("total_count", 21, "check_runs", firstPage)),
+                get(path + "2", Map.of("total_count", 21, "check_runs", List.of(failed))),
+                token, get(path + "1", Map.of("total_count", 2, "check_runs", List.of(run))),
+                token, get(path + "1", Map.of("total_count", 1, "check_runs", List.of(run))),
+                token, get(path + "1", Map.of("total_count", 1, "check_runs", List.of(
+                        Map.of("id", 17, "head_sha", "f".repeat(40), "status", "completed", "conclusion", "success"))))));
+        var github = client(requests);
+        assertEquals("UNSUCCESSFUL", github.checks(URL, COMMIT).state().name());
+        assertEquals("INCOMPLETE", github.checks(URL, COMMIT).state().name());
+        assertEquals("SUCCESS", github.checks(URL, COMMIT).state().name());
+        assertThrows(java.io.IOException.class, () -> github.checks(URL, COMMIT));
+        assertTrue(requests.isEmpty());
+    }
+
     private static Map<String, ?> pullResponse(String branch, String sha, boolean merged) {
         var repository = Map.of("id", 527);
         return Map.of("number", 42, "state", merged ? "closed" : "open", "draft", !merged, "merged", merged,

@@ -61,7 +61,15 @@ export function OrganizationAudit({ path, authorization }: { path: string; autho
       });
     }}>
       <label>Event type
-        <input name="eventType" maxLength={64} placeholder="MEMBER_CREATED" />
+        <input name="eventType" list="audit-event-types" maxLength={64} placeholder="MEMBER_CREATED" />
+        <datalist id="audit-event-types">
+          <option value="CODE_PUBLICATION_RESERVED" />
+          <option value="CODE_PUBLICATION_PROGRESS" />
+          <option value="CODE_PUBLICATION_RECONCILED" />
+          <option value="JIRA_COMMENT_REQUESTED" />
+          <option value="JIRA_COMMENT_RESULT" />
+          <option value="JIRA_COMMENT_VERIFIED" />
+        </datalist>
       </label>
       <label>Actor
         <input name="eventActor" maxLength={120} placeholder="operator" />

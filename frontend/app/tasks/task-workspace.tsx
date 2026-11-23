@@ -240,8 +240,8 @@ export function TaskWorkspace({ organizationId, permissions, orgPath, authorizat
           {gitHubTaskId === task.id && <>
             <CodeProposals key={task.id} path={orgPath + "/tasks/" + task.id + "/github-code-source"}
               authorization={authorization} canPropose={canPropose} canReview={canReview}
-              canPublish={permissions.includes("PUBLISH")}
-              canWriteBack={permissions.includes("WRITEBACK")} />
+              canPublish={permissions.includes("PUBLISH")} taskCancelled={task.status === "CANCELLED"}
+              canWriteBack={permissions.includes("WRITEBACK")} criteria={task.acceptance_criteria ?? []} />
             <GitHubWorkflow key={task.id + "-readme"}
             path={orgPath + "/tasks/" + task.id + "/github-source"} authorization={authorization}
             permissions={permissions} />

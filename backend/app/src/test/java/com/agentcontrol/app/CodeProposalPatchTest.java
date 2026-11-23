@@ -24,8 +24,11 @@ class CodeProposalPatchTest {
                 List.of("class Example {\r\n}", "class Example {\r\n    int version = 2;\r\n}\r\n"))) {
             Files.writeString(source, change.getFirst());
             Files.writeString(patch, CodeProposalPatch.create(path, change.getFirst(), change.getLast()));
-            var git = new ProcessBuilder(System.getenv("AGENTCONTROL_TEST_GIT_EXECUTABLE"), "apply",
-                    "--whitespace=nowarn", patch.toString()).directory(folder.toFile()).redirectErrorStream(true).start();
+            var command = new ProcessBuilder(System.getenv("AGENTCONTROL_TEST_GIT_EXECUTABLE"),
+                    "-c", "core.autocrlf=false", "apply",
+                    "--whitespace=nowarn", patch.toString()).directory(folder.toFile()).redirectErrorStream(true);
+            command.environment().put("GIT_CEILING_DIRECTORIES", folder.getParent().toString());
+            var git = command.start();
             try {
                 assertTrue(git.waitFor(5, TimeUnit.SECONDS), "git apply timed out");
                 assertEquals(0, git.exitValue(), () -> {

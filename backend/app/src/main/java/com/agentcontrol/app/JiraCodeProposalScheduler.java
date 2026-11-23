@@ -32,15 +32,16 @@ class JiraCodeProposalScheduler {
     @Scheduled(fixedDelay = 10000)
     void enqueueReadyTasks() {
         queue.recoverSavedProposals(organization, repository);
+        queue.expireInterrupted(organization, repository);
         queue.cancelIneligible(organization, repository);
         if (!github.automaticProviderAvailable(provider)) return;
         queue.enqueue(organization, repository, provider);
-        queue.claim(organization, repository, provider).ifPresent(task -> {
+        queue.claim(organization, repository, provider).ifPresent(claim -> {
             try {
-                github.generateQueuedProposal(organization, task, provider);
+                github.generateQueuedProposal(organization, claim, provider);
             } catch (RuntimeException failure) {
-                LOG.warn("Automatic Jira proposal failed for task {} ({})", task, failure.getClass().getSimpleName());
-                queue.fail(organization, task, JiraCodeProposalQueue.Failure.from(failure));
+                LOG.warn("Automatic Jira proposal failed for task {} ({})", claim.taskId(), failure.getClass().getSimpleName());
+                queue.fail(organization, claim, JiraCodeProposalQueue.Failure.from(failure));
             }
         });
     }

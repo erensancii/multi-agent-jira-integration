@@ -2,12 +2,14 @@
 
 import { useState } from "react";
 import { request } from "./api";
+import { AcceptanceEvidence, type Criterion } from "./acceptance-evidence";
 
 type Source = { id: string; file_path: string; commit_sha: string };
 type Settings = {
   automaticJob: { provider?: string; status: string; snapshot_id?: string; proposal_id?: string;
-    attempt_count?: number; retry_eligible?: boolean };
-  snapshots: Source[]; captureEnabled: boolean; claudeEnabled: boolean; checkoutEnabled: boolean;
+    attempt_count?: number; max_attempts?: number; failure_reason?: string; model_request_reserved?: boolean | null;
+    started_at?: string | null; finished_at?: string | null; retry_available_at?: string | null; retry_eligible?: boolean };
+  snapshots: Source[]; configuredSourcePath?: string; captureEnabled: boolean; claudeEnabled: boolean; checkoutEnabled: boolean;
   proposalTestsEnabled: boolean;
   proposalTestsAllowed: boolean;
   openAiEnabled: boolean;
@@ -36,13 +38,24 @@ type CheckoutCheck = { proposalId: string; commitSha: string; replacementSha256:
 type PublicationReadiness = {
   proposalId: string; replacementSha256: string; currentCommitSha: string;
   changed: boolean; approved: boolean; mavenPassed: boolean; baseCurrent: boolean;
+  acceptance?: { required: boolean; expected: number; passed: number };
+};
+type JiraDelivery = {
+  status: string;
+  provider_comment_id?: string | null;
+  published_commit_sha?: string | null;
+  checks_state?: string | null;
+  checks_at?: string | null;
 };
 type Publication = {
   mode: "DRAFT_PR" | "COMMIT_ONLY";
   status: "PREPARING" | "COMMIT_CREATED" | "BRANCH_CREATED" | "POSTED" | "STALE_BASE" | "UNCERTAIN" | null;
   commit_sha: string | null;
   pull_request: string | null;
+  checks_state: string | null;
+  checks_checked_at: string | null;
   remote_state: string | null;
+  remote_head_sha: string | null;
   remote_checked_at: string | null;
 };
 const publicationStatus: Record<NonNullable<Publication["status"]>, string> = {
@@ -54,7 +67,7 @@ const publicationStatus: Record<NonNullable<Publication["status"]>, string> = {
   UNCERTAIN: "GitHub result needs verification",
 };
 type MavenTest = {
-  proposalId: string; commitSha: string; replacementSha256: string; testedAt: string; testedBy: string;
+  proposalId: string; commitSha: string | null; replacementSha256: string; testedAt: string; testedBy: string;
   status: "PASSED" | "FAILED" | "TIMED_OUT" | "UNAVAILABLE";
 };
 const mavenStatus: Record<MavenTest["status"], string> = {
@@ -67,8 +80,10 @@ type SyntaxResult = {
   result: { status: "PASS" | "FAIL"; errors: { line: number; column: number; code: string }[] };
 };
 
-export function CodeProposals({ path, authorization, canPropose, canReview, canPublish, canWriteBack }: {
+export function CodeProposals({ path, authorization, canPropose, canReview, canPublish, canWriteBack, taskCancelled, criteria }: {
   path: string; authorization: string; canPropose: boolean; canReview: boolean; canPublish: boolean; canWriteBack: boolean;
+  taskCancelled: boolean;
+  criteria: Criterion[];
 }) {
   const [settings, setSettings] = useState<Settings>();
   const [selection, setSelection] = useState<{ id: string; proposals: Proposal[] }>();
@@ -76,7 +91,8 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
   const [syntax, setSyntax] = useState<SyntaxResult>();
   const [readiness, setReadiness] = useState<PublicationReadiness>();
   const [publication, setPublication] = useState<{ proposalId: string; result: Publication }>();
-  const [jiraDelivery, setJiraDelivery] = useState<{ proposalId: string; status: string }>();
+  const [jiraCommentId, setJiraCommentId] = useState("");
+  const [jiraDelivery, setJiraDelivery] = useState<JiraDelivery & { proposalId: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -110,11 +126,18 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
   const currentPublication = publication?.proposalId === detail?.id ? publication?.result : undefined;
   const currentDelivery = jiraDelivery?.proposalId === detail?.id ? jiraDelivery : undefined;
   const automaticJob = settings?.automaticJob;
+  const selectedPathCurrent = settings?.configuredSourcePath === undefined ||
+    settings.snapshots.find(source => source.id === selection?.id)?.file_path === settings.configuredSourcePath;
+  const proposalPathCurrent = settings?.configuredSourcePath === undefined ||
+    detail?.path === settings.configuredSourcePath;
 
-  async function loadJiraDelivery(proposalId: string, init?: RequestInit) {
-    const jiraPath = path.replace(/\/github-code-source$/, "/jira-comment") + "?proposalId=" + proposalId;
-    const result = await request<{ status: string }>(jiraPath, authorization, init);
-    setJiraDelivery({ proposalId, status: result.status });
+  async function loadJiraDelivery(proposalId: string, init?: RequestInit, commentId?: string) {
+    const params = new URLSearchParams({ proposalId });
+    if (commentId) params.set("commentId", commentId);
+    const jiraPath = path.replace(/\/github-code-source$/, "/jira-comment") +
+      (commentId ? "/verify?" : "?") + params.toString();
+    const result = await request<JiraDelivery>(jiraPath, authorization, init);
+    setJiraDelivery({ ...result, proposalId });
   }
 
   return <details className="jira-settings entry" onToggle={(event) => {
@@ -126,8 +149,20 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
     {busy && <p role="status">Working…</p>}
     {automaticJob && automaticJob.status !== "NOT_QUEUED" && <p role="status">
       Automatic proposal · {automaticJob.provider} · {automaticJob.status}
-      {automaticJob.attempt_count ? " · " + automaticJob.attempt_count + " of 3 attempts used" : ""}
+      {automaticJob.attempt_count ? " · " + automaticJob.attempt_count + " of " + (automaticJob.max_attempts ?? 3) + " attempts used" : ""}
     </p>}
+    {automaticJob?.retry_available_at && <p>
+      Retry eligible from {new Date(automaticJob.retry_available_at).toLocaleString()}
+    </p>}
+    {automaticJob?.started_at && <p>
+      Started {new Date(automaticJob.started_at).toLocaleString()}
+      {automaticJob.finished_at && (" | Finished " + new Date(automaticJob.finished_at).toLocaleString())}
+    </p>}
+    {automaticJob?.failure_reason === "WORKER_INTERRUPTED" &&
+      <p>{automaticJob.model_request_reserved === false
+        ? "The worker stopped before reserving a model request."
+        : "The worker stopped before saving a result. The model request may have reached the provider."}
+        {!automaticJob.retry_eligible && " Generate a proposal manually from a source snapshot."}</p>}
     {canPropose && automaticJob?.retry_eligible && <button disabled={busy} onClick={() => perform(async () => {
       const job = await request<Settings["automaticJob"]>(path + "/automatic-retry", authorization, { method: "POST" });
       setSettings(current => current && { ...current, automaticJob: job });
@@ -157,7 +192,8 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
         onClick={() => perform(() => select(snapshot.id))}>{snapshot.file_path} · {snapshot.commit_sha.slice(0, 12)}</button>
     </div>)}
     {selection && <div className="task">
-      {settings?.claudeEnabled && canPropose && <>
+      {!selectedPathCurrent && <p>This source path is no longer configured. Capture the current source to generate a new proposal.</p>}
+      {selectedPathCurrent && settings?.claudeEnabled && canPropose && <>
         <p>Claude requests remaining · {settings.claudeQuota.remaining} of {settings.claudeQuota.limit}</p>
         {settings.claudeUsage.measured_requests > 0 && <p>
           Recorded Claude usage · {settings.claudeUsage.input_tokens} input and {settings.claudeUsage.output_tokens} output tokens
@@ -177,7 +213,7 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
           }
         })}>Request Claude proposal</button>
       </>}
-      {settings?.openAiEnabled && canPropose && <>
+      {selectedPathCurrent && settings?.openAiEnabled && canPropose && <>
         <p>OpenAI requests remaining · {settings.openAiQuota.remaining} of {settings.openAiQuota.limit}</p>
         <button disabled={busy || settings.openAiQuota.remaining === 0} onClick={() => perform(async () => {
           try {
@@ -194,7 +230,7 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
         })}>Request OpenAI proposal</button>
       </>}
       {selection.proposals.length === 0 && <p>No saved proposals.</p>}
-      {canPropose && settings && ([
+      {selectedPathCurrent && canPropose && settings && ([
         ["deepseek", "DeepSeek", settings.deepSeekEnabled, settings.deepSeekQuota],
         ["gemini", "Gemini", settings.geminiEnabled, settings.geminiQuota],
       ] as const).map(([provider, label, enabled, quota]) => enabled && <div key={provider}>
@@ -238,6 +274,11 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
         <pre aria-label="Git patch">{detail.patch}</pre>
       </>}
       <details><summary>Proposed file content</summary><pre>{detail.replacement}</pre></details>
+      {selection && criteria.length > 0 && <AcceptanceEvidence
+        key={detail.id} codeProposal criteria={criteria} authorization={authorization}
+        endpoint={path + "/" + selection.id + "/proposal/" + detail.id + "/acceptance-evidence"}
+        artifactSha256={detail.replacementSha256}
+        canReview={canReview && !taskCancelled && currentPublication?.status === null} />}
       {detail.reviewDecision && <p>{detail.reviewDecision} · {detail.reviewedBy}</p>}
       {canReview && selection && !detail.reviewDecision && <div className="actions">
         {(["APPROVED", "REJECTED"] as const).map((decision) =>
@@ -251,7 +292,7 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
             setSyntax(reviewed.syntax ?? undefined);
           })}>{decision === "APPROVED" ? "Approve code proposal" : "Reject code proposal"}</button>)}
       </div>}
-      {settings?.checkoutEnabled && canPropose && selection && detail.changed &&
+      {proposalPathCurrent && settings?.checkoutEnabled && canPropose && selection && detail.changed &&
         <button disabled={busy} onClick={() => perform(async () => {
           const result = await request<CheckoutCheck>(
             path + "/" + selection.id + "/proposal/" + detail.id + "/checkout-check",
@@ -262,7 +303,7 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
         Proposal applied to a temporary checkout of <code>{detail.checkoutCheck.commitSha}</code> · {detail.checkoutCheck.checkedBy}
         {" · "}{new Date(detail.checkoutCheck.checkedAt).toLocaleString()}
       </p>}
-      {settings?.proposalTestsEnabled && canPropose && selection && detail.changed && detail.reviewDecision === "APPROVED" &&
+      {proposalPathCurrent && settings?.proposalTestsEnabled && canPropose && selection && detail.changed && detail.reviewDecision === "APPROVED" &&
         (settings.proposalTestsAllowed ? <button disabled={busy} onClick={() => perform(async () => {
           const result = await request<MavenTest>(
             path + "/" + selection.id + "/proposal/" + detail.id + "/maven-tests",
@@ -271,24 +312,29 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
           setReadiness(undefined);
         })}>Run Maven tests</button> : <p>Organization policy does not allow Maven tests.</p>)}
       {detail.mavenTest && <p role="status">
-        Maven tests · {mavenStatus[detail.mavenTest.status]} · <code>{detail.mavenTest.commitSha}</code>
+        Maven tests · {mavenStatus[detail.mavenTest.status]} · <code>{detail.mavenTest.commitSha ?? "Source commit not recorded"}</code>
         {" · "}{detail.mavenTest.testedBy}{" · "}{new Date(detail.mavenTest.testedAt).toLocaleString()}
       </p>}
-      {selection && <button disabled={busy} onClick={() => perform(async () => {
+      {taskCancelled && <p>Publishing is unavailable because the Jira task was cancelled.</p>}
+      {!taskCancelled && proposalPathCurrent && selection && <button disabled={busy} onClick={() => perform(async () => {
         setReadiness(undefined);
         setReadiness(await request<PublicationReadiness>(
           path + "/" + selection.id + "/proposal/" + detail.id + "/publication-readiness", authorization));
       })}>Check publication readiness</button>}
-      {readiness?.proposalId === detail.id && readiness.replacementSha256 === detail.replacementSha256 &&
+      {!taskCancelled && proposalPathCurrent && readiness?.proposalId === detail.id && readiness.replacementSha256 === detail.replacementSha256 &&
         <ul aria-label="Publication readiness">
           <li>{readiness.changed ? "Change present" : "No changes"}</li>
           <li>{readiness.approved ? "Review approved" : "Review approval required"}</li>
           <li>{readiness.mavenPassed ? "Maven tests passed" : "Passing Maven tests required"}</li>
+          {readiness.acceptance?.required && <li>{readiness.acceptance.expected === 0
+            ? "Jira acceptance criteria are required"
+            : readiness.acceptance.passed + " of " + readiness.acceptance.expected + " acceptance criteria passed"}</li>}
           <li>{readiness.baseCurrent ? "Base commit is current" : "Base commit has changed"} · <code>{readiness.currentCommitSha}</code></li>
         </ul>}
-      {canPublish && settings && selection &&
+      {!taskCancelled && proposalPathCurrent && canPublish && settings && selection &&
         (currentPublication?.status === null || (currentPublication?.status === "UNCERTAIN" && !currentPublication.commit_sha)) &&
         detail.changed && detail.reviewDecision === "APPROVED" && detail.mavenTest?.status === "PASSED" &&
+        detail.mavenTest.commitSha === detail.commitSha &&
         <>
         {settings.codePublicationAllowed && <button disabled={busy} onClick={() => perform(async () => {
           await loadPublication(selection.id, detail.id, { method: "POST" });
@@ -309,6 +355,14 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
         <button disabled={busy} onClick={() => perform(async () => {
           await loadPublication(selection.id, detail.id, { method: "POST" }, "/refresh");
         })}>Refresh GitHub PR state</button>}
+      {settings?.codePublicationObservationAllowed && selection && currentPublication?.status === "POSTED" &&
+        <button disabled={busy} onClick={() => perform(async () => {
+          await loadPublication(selection.id, detail.id, { method: "POST" }, "/checks");
+        })}>Refresh CI for the published commit</button>}
+      {currentPublication?.checks_state && currentPublication.checks_checked_at && <p role="status">
+        CI for published commit <code>{currentPublication.commit_sha}</code>: {currentPublication.checks_state.replaceAll("_", " ")}
+        {" (" + new Date(currentPublication.checks_checked_at).toLocaleString() + ")"}
+      </p>}
       {currentPublication?.status && <p role="status">
         {currentPublication.mode === "COMMIT_ONLY" && currentPublication.status === "BRANCH_CREATED"
           ? "Commit published on a new branch" : publicationStatus[currentPublication.status]}
@@ -317,14 +371,37 @@ export function CodeProposals({ path, authorization, canPropose, canReview, canP
       </p>}
       {currentPublication?.remote_state && currentPublication.remote_checked_at && <p role="status">
         GitHub PR · {currentPublication.remote_state} · {new Date(currentPublication.remote_checked_at).toLocaleString()}
+        {currentPublication.remote_head_sha &&
+          <>{" · Observed head "}<code>{currentPublication.remote_head_sha}</code></>}
       </p>}
+      {currentPublication?.remote_state === "DIVERGED" &&
+        <p role="status">The PR differs from the published revision. The CI result shown applies to the published commit.</p>}
       {settings?.codeWritebackAllowed && canWriteBack && currentPublication?.status === "POSTED" && <>
         <button disabled={busy} onClick={() => perform(() => loadJiraDelivery(detail.id))}>Check Jira comment status</button>
-        {currentDelivery?.status === "NOT_STARTED" &&
+        {currentDelivery?.status === "NOT_STARTED" && currentPublication.remote_state !== "DIVERGED" &&
           <button disabled={busy} onClick={() => perform(() => loadJiraDelivery(detail.id, { method: "POST" }))}>
             Post pull request link to Jira
           </button>}
-        {currentDelivery && currentDelivery.status !== "NOT_STARTED" && <p role="status">Jira comment · {currentDelivery.status}</p>}
+        {currentDelivery && currentDelivery.status !== "NOT_STARTED" && <p role="status">
+          Jira comment status: {currentDelivery.status}
+          {currentDelivery.provider_comment_id && <> | Comment ID <code>{currentDelivery.provider_comment_id}</code></>}
+        </p>}
+        {currentDelivery && ["POSTED", "UNCERTAIN"].includes(currentDelivery.status) && !currentDelivery.provider_comment_id &&
+          <>
+            <label>Jira comment ID <input inputMode="numeric" maxLength={64} value={jiraCommentId}
+              onChange={event => setJiraCommentId(event.target.value)} /></label>
+            <button disabled={busy || !/^[0-9]{1,64}$/.test(jiraCommentId)} onClick={() => perform(async () => {
+              await loadJiraDelivery(detail.id, { method: "POST" }, jiraCommentId);
+              setJiraCommentId("");
+            })}>Verify Jira comment ID</button>
+          </>}
+        {currentDelivery?.status === "UNCERTAIN" &&
+          <p>Check the Jira issue for this comment before any manual follow-up.</p>}
+        {currentDelivery?.status === "POSTED" && currentDelivery.checks_state && currentDelivery.checks_at && <p>
+          CI included in the Jira comment: {currentDelivery.checks_state.replaceAll("_", " ")}
+          {" (" + new Date(currentDelivery.checks_at).toLocaleString() + ")"}
+          {currentDelivery.published_commit_sha && <> | Commit <code>{currentDelivery.published_commit_sha}</code></>}
+        </p>}
       </>}
       {canPropose && selection && detail.path.endsWith(".java") &&
         <button disabled={busy} onClick={() => perform(async () => {

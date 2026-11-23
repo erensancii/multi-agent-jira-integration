@@ -101,11 +101,13 @@ Gemini için `compose.gemini.yaml` ile model kimliğini ve Gemini API anahtar do
 
 Organizasyon otomatik öneriyi etkinleştirdiyse **Automatic proposal** satırında seçilen sağlayıcı ve iş durumu görünür. İş sürerken **Refresh automatic proposal status** ile yeniden sorgulayın. İş tamamlandığında **Open automatic proposal** öneriyi doğrudan açar. On dakikadan uzun süre çalışıyor görünen iş ekranda **INTERRUPTED** olarak işaretlenir. İşleyici tek bir eşleşen otomatik öneri kaydı bulursa işi tamamlandı olarak günceller.
 
-İş **FAILED** durumundaysa ve üç deneme sınırına ulaşılmadıysa **Retry automatic proposal** ile yeniden kuyruğa alabilirsiniz. Yeni çalıştırmada sağlayıcının Jira kaydı kotası da kontrol edilir.
+İşleyici, model isteği rezerve edilmeden kesilen işi deneme sınırı içinde 30 saniye gecikmeyle otomatik olarak tekrar kuyruğa alır. Panel, işin en erken ne zaman çalışabileceğini gösterir. İstek rezerve edildiyse veya rezervasyon durumu bilinmiyorsa kesilen iş **FAILED** olarak kaydedilir. Diğer başarısız işlerde **Retry automatic proposal** görünüyorsa tekrar deneyebilirsiniz. Yeni denemede Jira kaydı kotası yeniden kontrol edilir.
+
+Yapılandırılan kaynak yolu değişirse eski öneriler geçmişte görüntülenebilir. Yeni test ve yayın işlemleri için güncel kaynak yolundan öneri oluşturun.
 
 Yerel Git aynası ayarlandıysa **Verify proposal applies** ile önerinin kayıtlı commit’e uygulanabildiğini kontrol edin. AgentControl değişikliği geçici kopyaya uygular ve sonucu öneri ayrıntısına kaydeder.
 
-Maven test ortamı ve organizasyon izni etkinse, başka bir inceleyenin onayladığı öneride **Run Maven tests** görünür. Düğmeye tıkladığınızda AgentControl öneriyi geçici kopyaya uygular ve projenin Maven testlerini çalıştırır. Son durum, commit, kullanıcı ve çalışma zamanı öneri ayrıntısında gösterilir.
+Maven test ortamı ve organizasyon izni etkinse, başka bir inceleyenin onayladığı öneride **Run Maven tests** görünür. Düğmeye tıkladığınızda AgentControl öneriyi geçici kopyaya uygular ve projenin Maven testlerini çalıştırır. Son durum, test edilen kaynak commit, kullanıcı ve çalışma zamanı öneri ayrıntısında gösterilir. Kaynak commit bilgisi olmayan eski test kayıtları için yeni yayın öncesinde testi yeniden çalıştırın.
 
 **Check publication readiness** öneride değişiklik olup olmadığını, inceleme onayını, son Maven testinin sonucunu ve GitHub hedef dalının hâlâ kayıtlı commit’te olup olmadığını gösterir. GitHub’daki dal güncellendiyse bu kontrolü yeniden çalıştırın.
 
@@ -113,13 +115,41 @@ GitHub yayını ve organizasyon izni etkinse, yayın yetkisine sahip kullanıcı
 
 Sadece commit yayımlamak için **Create commit on a new branch** seçeneğini kullanın. Commit ayrı bir dala yazılır ve hash’i öneri ayrıntısında görünür. Organizasyonda bu işlem için `COMMIT_GITHUB_CODE_PROPOSAL=ALLOW`, taslak PR açmak için `PUBLISH_GITHUB_CODE_PROPOSAL=ALLOW` gerekir.
 
-Yayın sonucu belirsizse ve commit kaydedildiyse, yayın yetkisine sahip kullanıcı **Check GitHub for the pull request** ile GitHub’daki PR’ı doğrulayabilir. Bu kontrol için organizasyonda `READ_GITHUB_PUBLICATION=ALLOW` gerekir. Eşleşen PR bulunduğunda bağlantısı kaydedilir.
+Yayın sonucu belirsizse ve commit kaydedildiyse, yayın yetkisine sahip kullanıcı **Check GitHub for the pull request** ile GitHub’daki PR’ı doğrulayabilir. Bu kontrol için organizasyonda `READ_GITHUB_PUBLICATION=ALLOW` gerekir. Yayın başlangıcından iki dakika sonra işlem hâlâ commit veya dal kaydı aşamasındaysa panel doğrulama seçeneğini gösterir. GitHub üzerinde aynı commit ve dalla eşleşen PR bulunduğunda bağlantısı kaydedilir.
 
 Yayın sonucu belirsizse ve işlem commit kaydetme aşamasına ulaşmadıysa, **Retry draft pull request** ile yeniden deneyebilirsiniz. GitHub’da dal oluşturmadan önce commit kimliği kaydedilir.
 
 `READ_GITHUB_PUBLICATION=ALLOW` etkinse, yayınlanan öneride **Refresh GitHub PR state** GitHub’daki durumu ve kontrol zamanını kaydeder. PR’ın taslak, açık, kapalı, birleştirilmiş veya kayıtlı commit ve dallardan ayrılmış olduğunu görebilirsiniz.
 
-Jira yorum gönderme ayarları etkinse ve yazma yetkiniz varsa, yayınlanan öneride **Check Jira comment status** ile gönderim durumunu kontrol edin. **Post pull request link to Jira**, PR bağlantısını görevin bağlı olduğu Jira kaydına yorum olarak ekler. AgentControl aynı yayın için ikinci gönderim isteğini reddeder.
+Jira yorum gönderme ayarları etkinse ve yazma yetkiniz varsa, yayınlanan öneride **Check Jira comment status** ile gönderim durumunu kontrol edin. **Post pull request link to Jira**, PR bağlantısını, yayınlanan commit SHA değerini ve varsa son CI gözlemini kontrol zamanıyla birlikte Jira kaydına yorum olarak ekler. AgentControl aynı yayın için ikinci gönderim isteğini reddeder.
+
+### Otomatik model işleyicisini çalıştırın
+
+Otomatik öneri işleyicisi backend sürecinde başlar. GitHub katmanını ve seçtiğiniz model sağlayıcısının Compose katmanını birlikte kullanın. Örneğin OpenAI ile `GITHUB_APP_AUTO_PROPOSALS_ENABLED=true` ve `GITHUB_APP_AUTO_PROPOSAL_PROVIDER=OPENAI` ayarlandıktan sonra şu komut backend ve paneli başlatır.
+
+```sh
+docker compose -f compose.yaml -f compose.github.yaml -f compose.openai.yaml up --build --wait
+```
+
+Aynı organizasyonda `AUTO_GENERATE_JIRA_CODE_PROPOSAL=ALLOW`, `READ_GITHUB_CODE_SOURCE=ALLOW` ve seçili sağlayıcının `GENERATE_<SAĞLAYICI>_CODE_PROPOSAL=ALLOW` politikasını açın. Pilot için `mock-worker` profilini açmayın. Bu profil aynı Jira kuyruğundan fixture görevleri alır.
+
+Maven testiyle yayına kadar ilerleyecekseniz backend JVM’ini Docker ve tar erişimi olan bir host üzerinde çalıştırın. Standart Compose backend imajı GitHub ve model çağrılarını yapabilir. Maven test çağrısı için Docker istemcisi ve runner imajı hostta hazır olmalıdır.
+
+### Aşama 1 canlı pilot kabulü
+
+Test Jira projesini ve GitHub deposunu aynı AgentControl organizasyonuna bağlayın. GitHub App kurulumunu test deposuyla sınırlandırın. Taslak PR için Contents ve Pull requests yazma izinlerini, CI okuma için Checks okuma iznini açın. Jira webhook ile yorum gönderiminin aynı Cloud site kimliğini kullandığını doğrulayın. Model sağlayıcısını, kaynak dosya yolunu ve Maven runner için aynı commit’i içeren Git aynasını yapılandırın.
+
+Backend JVM için kullanılacak ortam değişkenlerini denetlemek üzere `node --env-file=.env scripts/check-pilot-config.mjs` çalıştırın. Komut ayar adlarını ve yerel dosya erişimini denetler. Dış servislere bağlanmaz.
+
+1. Test Jira projesinde `ai-ready` etiketi olan ve açık kabul kriterleri içeren gerçek bir görev oluşturun. AgentControl’de eşleşen Jira anahtarını, doğru depoyu ve modelin hazırladığı öneriyi kontrol edin.
+2. Kaynak commit’i ve öneri değişikliğini inceleyin. Ayrı bir hesapla öneriyi onaylayın. **Run Maven tests** sonucunda onaylı önerinin kayıtlı commit üzerinde geçtiğini doğrulayın.
+3. **Create draft pull request** ile yayınlayın. **Refresh GitHub PR state** sonucunda PR’ın taslak durumda olduğunu doğrulayın. Panelde gözlenen head SHA değerini yayın SHA değeriyle karşılaştırın.
+4. **Refresh CI for the published commit** ile GitHub check run sonucunu alın. Başarıyı kaydetmeden önce GitHub’daki beklenen kontrollerin tamamlandığını doğrulayın. Eksik sonuç varsa GitHub’daki kontrol listesini de inceleyin.
+5. Jira yorumunu gönderin. Jira’daki yorumun aynı PR bağlantısını ve yayınlanan SHA’yı içerdiğini doğrulayın. Paneldeki Jira yorum kimliğini kaydedin. Aynı yayın için ikinci gönderim isteğinin reddedildiğini kontrol edin.
+
+Yerel Compose üzerinde kayıtlı kanıtları okumak için operator parolası ortamda tanımlıyken `node scripts/verify-live-pilot.mjs <organization> <task> <snapshot> <proposal>` çalıştırın. Komut yalnızca AgentControl kayıtlarını okur. GitHub ve Jira bilgilerini güncellemek için paneldeki yenileme adımlarını tamamlayın.
+
+Pilot kaydında Jira görev anahtarını, öneri kimliğini, kaynak ve yayın SHA’larını, PR numarasını, CI sonucunu ve Jira yorum kimliğini birlikte saklayın.
 
 ## 9. Ekip standartlarını yönetin
 

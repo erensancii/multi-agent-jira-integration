@@ -1,5 +1,6 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.task.ProposalSourcePath;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -9,7 +10,7 @@ final class CodeProposalPatch {
     private CodeProposalPatch() {}
 
     static String create(String path, String source, String replacement) {
-        if (!GitHubReadClient.validSourcePath(path)) throw new IllegalArgumentException("Invalid Git path");
+        if (!ProposalSourcePath.isValid(path)) throw new IllegalArgumentException("Invalid Git path");
         if (source.equals(replacement)) return "";
         var before = lines(source);
         var after = lines(replacement);

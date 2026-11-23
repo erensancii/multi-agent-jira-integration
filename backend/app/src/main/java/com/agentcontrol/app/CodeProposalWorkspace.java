@@ -1,5 +1,6 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.task.ProposalSourcePath;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -100,7 +101,7 @@ final class CodeProposalWorkspace {
     }
 
     static void apply(Path checkout, String path, String original, String replacement) throws IOException {
-        if (!GitHubReadClient.validSourcePath(path)) {
+        if (!ProposalSourcePath.isValid(path)) {
             throw new IllegalArgumentException("Invalid proposal path");
         }
         if (!Files.isDirectory(checkout, LinkOption.NOFOLLOW_LINKS)) {

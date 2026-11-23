@@ -1,5 +1,8 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.task.ProposalSourcePath;
+import com.agentcontrol.core.task.PublicationChecks;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
@@ -50,13 +53,13 @@ final class GitHubReadClient {
     }
 
     Source sourceFile(String configuredUrl, String path) throws IOException, InterruptedException, GeneralSecurityException {
-        if (!validSourcePath(path)) throw new IllegalArgumentException("Invalid GitHub source path");
+        if (!ProposalSourcePath.isValid(path)) throw new IllegalArgumentException("Invalid GitHub source path");
         return sourceFile(resolve(configuredUrl, CONTENTS_READ), path);
     }
 
     Source sourceFileAtCommit(String configuredUrl, String path, String commit, String branch)
             throws IOException, InterruptedException, GeneralSecurityException {
-        if (!validSourcePath(path) || commit == null || !commit.matches("[a-f0-9]{40}")) {
+        if (!ProposalSourcePath.isValid(path) || commit == null || !commit.matches("[a-f0-9]{40}")) {
             throw new IllegalArgumentException("Invalid pinned GitHub source");
         }
         String name = repositoryName(configuredUrl);
@@ -106,11 +109,6 @@ final class GitHubReadClient {
         }
         if (matched == null) throw new IOException("Source file is missing from the pinned commit");
         return matched;
-    }
-
-    static boolean validSourcePath(String path) {
-        return path != null && path.length() <= 240
-                && path.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){0,11}");
     }
 
     private Revision resolve(String configuredUrl, Map<String, String> permissions) throws IOException, InterruptedException, GeneralSecurityException {
@@ -179,7 +177,7 @@ final class GitHubReadClient {
     void publishCode(String url, Publication proposal, String path, String originalBlob, boolean commitOnly,
                      java.util.function.Consumer<Progress> checkpoint)
             throws IOException, InterruptedException, GeneralSecurityException {
-        if (!validSourcePath(path) || originalBlob == null || !originalBlob.matches("[a-f0-9]{40}")) {
+        if (!ProposalSourcePath.isValid(path) || originalBlob == null || !originalBlob.matches("[a-f0-9]{40}")) {
             throw new IllegalArgumentException("Invalid code publication source");
         }
         publish(url, proposal, path, originalBlob, codePublicationBranch(proposal.id()),
@@ -265,6 +263,59 @@ final class GitHubReadClient {
         if (!number.matches("[1-9][0-9]{0,8}")) throw new IOException("Invalid stored pull request number");
         var result = send(request("/repos/" + repo + "/pulls/" + number, installationToken(CONTENTS_READ)).GET().build(), 200);
         return classifyPull(result, pull, Integer.parseInt(number), repositoryId);
+    }
+
+    PublicationChecks checks(String configuredUrl, String commit)
+            throws IOException, InterruptedException, GeneralSecurityException {
+        if (!commit.matches("[a-f0-9]{40}")) throw new IOException("Invalid publication commit");
+        String repo = repositoryName(configuredUrl);
+        String token = installationToken(Map.of("checks", "read"));
+        int pageSize = 20;
+        int maxPages = 5;
+        int total = -1;
+        int pending = 0;
+        int unsuccessful = 0;
+        var ids = new java.util.HashSet<Long>();
+        String path = "/repos/" + repo + "/commits/" + commit + "/check-runs?per_page=" + pageSize;
+        for (int page = 1; page <= maxPages; page++) {
+            var response = send(request(path + "&page=" + page, token).GET().build(), 200);
+            var checks = parseChecks(response, commit, ids);
+            if (total != -1 && checks.total() != total) {
+                throw new IOException("GitHub check runs changed during pagination");
+            }
+            total = checks.total();
+            pending += checks.pending();
+            unsuccessful += checks.unsuccessful();
+            if (ids.size() > total || checks.observed() > pageSize) {
+                throw new IOException("Invalid GitHub check runs pagination");
+            }
+            if (ids.size() == total || checks.observed() < pageSize) break;
+        }
+        return new PublicationChecks(total, pending, unsuccessful, ids.size());
+    }
+
+    private static PublicationChecks parseChecks(JsonNode response, String commit, java.util.Set<Long> ids)
+            throws IOException {
+        var count = response.path("total_count");
+        var runs = response.path("check_runs");
+        if (!count.isIntegralNumber() || !count.canConvertToInt() || !runs.isArray()
+                || count.intValue() < runs.size()) {
+            throw new IOException("Invalid GitHub check runs response");
+        }
+        int pending = 0;
+        int unsuccessful = 0;
+        for (var run : runs) {
+            var id = run.path("id");
+            var status = run.path("status");
+            if (!commit.equals(run.path("head_sha").asText()) || !id.isIntegralNumber()
+                    || !id.canConvertToLong() || id.longValue() <= 0 || !ids.add(id.longValue())
+                    || !status.isTextual() || status.asText().isBlank()) {
+                throw new IOException("GitHub check run could not be verified");
+            }
+            if (!"completed".equals(status.asText())) pending++;
+            else if (!"success".equals(run.path("conclusion").asText())) unsuccessful++;
+        }
+        return new PublicationChecks(count.intValue(), pending, unsuccessful, runs.size());
     }
 
     Optional<ReconciledPull> reconcile(String configuredUrl, ReconciliationTarget target)

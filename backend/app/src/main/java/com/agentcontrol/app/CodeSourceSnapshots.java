@@ -1,8 +1,12 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.task.ProposalSourcePath;
 import com.agentcontrol.app.organization.application.OrganizationAudit;
 
 import com.agentcontrol.core.ExecutionArtifact;
+import com.agentcontrol.core.TaskReadiness;
+import com.agentcontrol.core.task.AutomaticProposalRecovery;
+import com.agentcontrol.core.task.PublicationChecks;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
@@ -33,7 +37,7 @@ class CodeSourceSnapshots {
     @Transactional
     public Snapshot capture(UUID organization, UUID task, UUID repository, String path,
                             GitHubReadClient.Source source, String actor) {
-        if (!GitHubReadClient.validSourcePath(path) ||
+        if (!ProposalSourcePath.isValid(path) ||
                 !source.blobSha().equals(GitHubTextBlob.gitHash(source.content().getBytes(StandardCharsets.UTF_8)))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "GitHub code source is invalid");
         }
@@ -68,6 +72,11 @@ class CodeSourceSnapshots {
     public Proposal saveProposal(UUID organization, UUID task, UUID repository, UUID snapshotId,
                                  Provider provider, String model, String replacement, String actor) {
         lockTaskRepository(organization, task, repository);
+        return persistProposal(organization, task, repository, snapshotId, provider, model, replacement, actor);
+    }
+
+    private Proposal persistProposal(UUID organization, UUID task, UUID repository, UUID snapshotId,
+                                     Provider provider, String model, String replacement, String actor) {
         var snapshot = read(organization, task, repository, snapshotId);
         var artifact = ExecutionArtifact.fromDiff(replacement);
         UUID id = UUID.randomUUID();
@@ -91,17 +100,19 @@ class CodeSourceSnapshots {
 
     @Transactional
     public Proposal saveAutomaticProposal(UUID organization, UUID task, UUID repository, UUID snapshotId,
-                                          Provider provider, String model, String replacement) {
-        var proposal = saveProposal(organization, task, repository, snapshotId, provider, model, replacement,
+                                          Provider provider, String model, String replacement, int attempt) {
+        lockTaskRepository(organization, task, repository);
+        checkAutomaticJob(organization, task, provider, attempt);
+        var proposal = persistProposal(organization, task, repository, snapshotId, provider, model, replacement,
                 JiraCodeProposalQueue.AUDIT_ACTOR);
         int completed = db.update("""
                 UPDATE jira_code_proposal_job SET status = 'COMPLETED', finished_at = now(),
                     snapshot_id = ?, proposal_id = ?
-                WHERE organization_id = ? AND task_id = ? AND provider = ? AND status = 'RUNNING'
+                WHERE organization_id = ? AND task_id = ? AND provider = ? AND status = 'RUNNING' AND attempt_count = ?
                     AND EXISTS (SELECT 1 FROM engineering_task t
                         WHERE (t.organization_id, t.id) = (jira_code_proposal_job.organization_id, jira_code_proposal_job.task_id)
                             AND t.status = 'QUEUED')
-                """, snapshotId, proposal.id(), organization, task, provider.name());
+                """, snapshotId, proposal.id(), organization, task, provider.name(), attempt);
         if (completed != 1) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "The automatic proposal job is no longer eligible");
         }
@@ -116,7 +127,7 @@ class CodeSourceSnapshots {
         return db.query("""
                 SELECT provider, model, replacement, replacement_sha256, requested_by, created_at,
                        syntax_result::text AS syntax_result, syntax_checked_at, review_decision, reviewed_by, reviewed_at,
-                       checkout_checked_at, checkout_checked_by, maven_test_status, maven_test_at, maven_test_by
+                       checkout_checked_at, checkout_checked_by, maven_test_status, maven_test_at, maven_test_by, maven_test_commit_sha
                 FROM task_code_proposal WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
                 """, (row, index) -> {
                     String replacement = row.getString("replacement");
@@ -136,7 +147,7 @@ class CodeSourceSnapshots {
                             checkoutCheck(proposalId, snapshot.commitSha(), hash,
                                     row.getObject("checkout_checked_at", OffsetDateTime.class),
                                     row.getString("checkout_checked_by")),
-                            mavenTest(proposalId, snapshot.commitSha(), hash, row.getString("maven_test_status"),
+                            mavenTest(proposalId, row.getString("maven_test_commit_sha"), hash, row.getString("maven_test_status"),
                                     row.getObject("maven_test_at", OffsetDateTime.class), row.getString("maven_test_by")));
                 }, organization, task, snapshot.id(), proposalId).stream().findFirst().orElseThrow(() ->
                         new ResponseStatusException(HttpStatus.NOT_FOUND, "Code proposal not found"));
@@ -189,13 +200,13 @@ class CodeSourceSnapshots {
         lockTaskRepository(organization, task, repository);
         var run = db.query("""
                 UPDATE task_code_proposal SET maven_test_status = ?, maven_test_at = now(), maven_test_by = ?,
-                    maven_test_sha256 = replacement_sha256
+                    maven_test_sha256 = replacement_sha256, maven_test_commit_sha = ?
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ? AND replacement_sha256 = ?
                     AND review_decision = 'APPROVED'
                 RETURNING maven_test_at
                 """, (row, index) -> mavenTest(proposal.id(), proposal.commitSha(), proposal.replacementSha256(),
                         result.name(), row.getObject("maven_test_at", OffsetDateTime.class), actor),
-                result.name(), actor, organization, task, proposal.snapshotId(), proposal.id(), proposal.replacementSha256())
+                result.name(), actor, proposal.commitSha(), organization, task, proposal.snapshotId(), proposal.id(), proposal.replacementSha256())
                 .stream().findFirst().orElseThrow(() ->
                         new ResponseStatusException(HttpStatus.CONFLICT, "The approved proposal is no longer available"));
         audit.record(organization, actor, "CODE_PROPOSAL_MAVEN_TESTED", proposal.id().toString(), result.name());
@@ -211,6 +222,68 @@ class CodeSourceSnapshots {
         return time == null ? null : new CheckoutCheck(proposalId, "APPLIED", commit, hash, time, actor);
     }
 
+    List<Map<String, Object>> acceptanceEvidence(UUID organization, UUID task, Proposal proposal) {
+        return db.queryForList("""
+                SELECT criterion_number, result, evidence, reviewed_by, reviewed_at
+                FROM code_proposal_acceptance_evidence
+                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND proposal_id = ?
+                ORDER BY criterion_number
+                """, organization, task, proposal.snapshotId(), proposal.id());
+    }
+
+    @Transactional
+    public void recordAcceptanceEvidence(UUID organization, UUID task, UUID repository, Proposal proposal,
+                                         int criterion, String hash, String result, String evidence, String actor) {
+        lockTaskRepository(organization, task, repository);
+        if (criterion < 1 || criterion > acceptanceCriterionCount(organization, task)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Jira acceptance criterion not found");
+        }
+        if (actor.equals(proposal.requestedBy())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "A different reviewer is required");
+        }
+        if (!proposal.replacementSha256().equals(hash) || publication(organization, task, proposal).get("status") != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Expected the checksum of an unpublished proposal");
+        }
+        db.update("""
+                INSERT INTO code_proposal_acceptance_evidence
+                    (organization_id, task_id, snapshot_id, proposal_id, criterion_number, result, evidence, reviewed_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (organization_id, task_id, snapshot_id, proposal_id, criterion_number)
+                DO UPDATE SET result = EXCLUDED.result, evidence = EXCLUDED.evidence,
+                    reviewed_by = EXCLUDED.reviewed_by, reviewed_at = now()
+                """, organization, task, proposal.snapshotId(), proposal.id(), criterion, result, evidence.strip(), actor);
+        audit.record(organization, actor, "CODE_PROPOSAL_ACCEPTANCE_EVIDENCE", proposal.id().toString(),
+                "AC-" + criterion + ":" + result);
+    }
+
+    private int acceptanceCriterionCount(UUID organization, UUID task) {
+        String description = db.queryForObject("""
+                SELECT issue_description FROM engineering_task WHERE organization_id = ? AND id = ?
+                """, String.class, organization, task);
+        return TaskReadiness.criteria(description).size();
+    }
+
+    record AcceptanceReadiness(boolean required, int expected, int passed) {
+        boolean satisfied() {
+            return !required || (expected > 0 && expected == passed);
+        }
+    }
+
+    AcceptanceReadiness acceptanceReadiness(UUID organization, UUID task, Proposal proposal) {
+        var policy = db.queryForList("""
+                SELECT value FROM organization_configuration WHERE organization_id = ? AND kind = 'policies'
+                    AND name = 'REQUIRE_JIRA_ACCEPTANCE_EVIDENCE' FOR SHARE
+                """, String.class, organization);
+        if (!policy.contains("ALLOW")) return new AcceptanceReadiness(false, 0, 0);
+        int expected = acceptanceCriterionCount(organization, task);
+        int passed = db.queryForObject("""
+                SELECT count(*) FROM code_proposal_acceptance_evidence
+                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND proposal_id = ?
+                    AND result = 'PASS' AND criterion_number BETWEEN 1 AND ?
+                """, Integer.class, organization, task, proposal.snapshotId(), proposal.id(), expected);
+        return new AcceptanceReadiness(true, expected, passed);
+    }
+
     @Transactional
     public void reservePublication(UUID organization, UUID task, UUID repository, Proposal proposal, String actor) {
         reservePublication(organization, task, repository, proposal, actor, false);
@@ -218,57 +291,123 @@ class CodeSourceSnapshots {
 
     @Transactional
     public void reservePublication(UUID organization, UUID task, UUID repository, Proposal proposal, String actor, boolean commitOnly) {
-        lockTaskRepository(organization, task, repository);
+        if ("CANCELLED".equals(lockTaskRepository(organization, task, repository))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Cancelled Jira tasks cannot publish code proposals");
+        }
+        if (!acceptanceReadiness(organization, task, proposal).satisfied()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Passing evidence is required for every Jira acceptance criterion");
+        }
         if (!proposal.changed() || db.update("""
                 UPDATE task_code_proposal SET publication_status = 'PREPARING', publication_by = ?, publication_at = now(),
                     publication_mode = ?
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
                     AND replacement_sha256 = ? AND reviewed_sha256 = replacement_sha256
                     AND review_decision = 'APPROVED' AND maven_test_status = 'PASSED'
-                    AND maven_test_sha256 = replacement_sha256
+                    AND maven_test_sha256 = replacement_sha256 AND maven_test_commit_sha = ?
+                    AND EXISTS (SELECT 1 FROM task_code_source_snapshot source
+                        WHERE (source.organization_id, source.task_id, source.id) =
+                            (task_code_proposal.organization_id, task_code_proposal.task_id, task_code_proposal.snapshot_id)
+                            AND source.commit_sha = task_code_proposal.maven_test_commit_sha)
                     AND (publication_status IS NULL OR
                          (publication_status = 'UNCERTAIN' AND publication_commit IS NULL))
                 """, actor, commitOnly ? "COMMIT_ONLY" : "DRAFT_PR", organization, task,
-                proposal.snapshotId(), proposal.id(), proposal.replacementSha256()) != 1) {
+                proposal.snapshotId(), proposal.id(), proposal.replacementSha256(), proposal.commitSha()) != 1) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Publication requires an approved, tested change and an available attempt");
         }
         audit.record(organization, actor, "CODE_PUBLICATION_RESERVED", proposal.id().toString(), proposal.replacementSha256());
     }
 
-    boolean publicationProgress(UUID organization, UUID task, Proposal proposal, GitHubReadClient.Progress progress) {
-        return db.update("""
-                UPDATE task_code_proposal SET publication_status = ?,
-                    publication_commit = COALESCE(?, publication_commit), publication_pr = ?
+    @Transactional
+    public boolean publicationProgress(UUID organization, UUID task, Proposal proposal, GitHubReadClient.Progress progress) {
+        var publishers = db.queryForList("""
+                UPDATE task_code_proposal SET publication_status = incoming.status,
+                    publication_commit = COALESCE(incoming.commit_sha, publication_commit), publication_pr = incoming.pull_request,
+                    publication_remote_state = CASE WHEN incoming.status = 'POSTED' THEN 'DRAFT' ELSE publication_remote_state END,
+                    publication_remote_head_sha = CASE WHEN incoming.status = 'POSTED' THEN incoming.commit_sha ELSE publication_remote_head_sha END,
+                    publication_remote_at = CASE WHEN incoming.status = 'POSTED' THEN now() ELSE publication_remote_at END
+                FROM (VALUES (CAST(? AS text), CAST(? AS text), CAST(? AS text))) incoming(status, commit_sha, pull_request)
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
                     AND publication_status IN ('PREPARING', 'COMMIT_CREATED', 'BRANCH_CREATED')
-                """, progress.status(), progress.commit(), progress.pullRequest(),
-                organization, task, proposal.snapshotId(), proposal.id()) == 1;
+                    AND CASE incoming.status
+                        WHEN 'PREPARING' THEN publication_status = 'PREPARING'
+                        WHEN 'STALE_BASE' THEN publication_status = 'PREPARING'
+                        WHEN 'COMMIT_CREATED' THEN publication_status = 'PREPARING' AND incoming.commit_sha IS NOT NULL
+                        WHEN 'BRANCH_CREATED' THEN publication_status = 'COMMIT_CREATED'
+                            AND incoming.commit_sha = publication_commit
+                        WHEN 'POSTED' THEN publication_mode = 'DRAFT_PR' AND publication_status = 'BRANCH_CREATED'
+                            AND incoming.commit_sha = publication_commit AND incoming.pull_request IS NOT NULL
+                        WHEN 'UNCERTAIN' THEN true
+                        ELSE false
+                    END
+                RETURNING publication_by
+                """, String.class, progress.status(), progress.commit(), progress.pullRequest(),
+                organization, task, proposal.snapshotId(), proposal.id());
+        if (publishers.isEmpty()) return false;
+        if (!"PREPARING".equals(progress.status())) {
+            audit.record(organization, publishers.getFirst(), "CODE_PUBLICATION_PROGRESS", proposal.id().toString(),
+                    progress.status());
+        }
+        return true;
     }
 
     Map<String, Object> publication(UUID organization, UUID task, Proposal proposal) {
         return db.queryForMap("""
-                SELECT publication_status AS status, publication_commit AS commit_sha, publication_pr AS pull_request,
+                SELECT CASE WHEN publication_mode = 'DRAFT_PR'
+                            AND publication_status IN ('COMMIT_CREATED', 'BRANCH_CREATED')
+                            AND publication_at <= now() - interval '2 minutes'
+                        THEN 'UNCERTAIN' ELSE publication_status END AS status,
+                       publication_commit AS commit_sha, publication_pr AS pull_request,
                        publication_by AS requested_by, publication_at AS requested_at,
                        publication_remote_state AS remote_state, publication_remote_at AS remote_checked_at,
-                       publication_mode AS mode
+                       publication_remote_head_sha AS remote_head_sha, publication_mode AS mode,
+                       publication_checks_state AS checks_state, publication_checks_at AS checks_checked_at
                 FROM task_code_proposal WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
                 """, organization, task, proposal.snapshotId(), proposal.id());
     }
 
-    void observePublication(UUID organization, UUID task, Proposal proposal, String commit, String state) {
-        db.update("""
-                UPDATE task_code_proposal SET publication_remote_state = ?, publication_remote_at = now()
-                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
-                    AND publication_status = 'POSTED' AND publication_commit = ?
-                """, state, organization, task, proposal.snapshotId(), proposal.id(), commit);
+    OffsetDateTime publicationObservationStartedAt() {
+        return db.queryForObject("SELECT clock_timestamp()", (row, index) -> row.getObject(1, OffsetDateTime.class));
     }
 
-    void reconcilePublication(UUID organization, UUID task, Proposal proposal, String commit, String pullRequest) {
+    void observePublication(UUID organization, UUID task, Proposal proposal, String commit,
+                            OffsetDateTime startedAt, GitHubReadClient.Observation observation) {
         db.update("""
-                UPDATE task_code_proposal SET publication_status = 'POSTED', publication_pr = ?
+                UPDATE task_code_proposal SET publication_remote_state = ?, publication_remote_at = ?,
+                    publication_remote_head_sha = ?
                 WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
-                    AND publication_status = 'UNCERTAIN' AND publication_commit = ?
-                """, pullRequest, organization, task, proposal.snapshotId(), proposal.id(), commit);
+                    AND publication_status = 'POSTED' AND publication_commit = ?
+                    AND (publication_remote_at IS NULL OR publication_remote_at < ?)
+                """, observation.status(), startedAt, observation.headSha(),
+                organization, task, proposal.snapshotId(), proposal.id(), commit, startedAt);
+    }
+
+    void observeChecks(UUID organization, UUID task, Proposal proposal, String commit,
+                       OffsetDateTime startedAt, PublicationChecks checks) {
+        db.update("""
+                UPDATE task_code_proposal SET publication_checks_state = ?, publication_checks_at = ?
+                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
+                    AND publication_status = 'POSTED' AND publication_commit = ?
+                    AND (publication_checks_at IS NULL OR publication_checks_at < ?)
+                """, checks.state().name(), startedAt, organization, task, proposal.snapshotId(), proposal.id(), commit, startedAt);
+    }
+
+    @Transactional
+    public void reconcilePublication(UUID organization, UUID task, Proposal proposal, OffsetDateTime startedAt,
+                                     GitHubReadClient.ReconciledPull pull, String actor) {
+        int reconciled = db.update("""
+                UPDATE task_code_proposal SET publication_status = 'POSTED', publication_pr = ?,
+                    publication_remote_state = ?, publication_remote_head_sha = ?, publication_remote_at = ?
+                WHERE organization_id = ? AND task_id = ? AND snapshot_id = ? AND id = ?
+                    AND publication_mode = 'DRAFT_PR' AND publication_commit = ?
+                    AND (publication_status = 'UNCERTAIN' OR
+                        (publication_status IN ('COMMIT_CREATED', 'BRANCH_CREATED')
+                            AND publication_at <= now() - interval '2 minutes'))
+                """, pull.url(), pull.observation().status(), pull.observation().headSha(), startedAt,
+                organization, task, proposal.snapshotId(), proposal.id(), pull.observation().headSha());
+        if (reconciled == 1) {
+            audit.record(organization, actor, "CODE_PUBLICATION_RECONCILED", proposal.id().toString(),
+                    pull.observation().status());
+        }
     }
 
     SyntaxCheck saveSyntax(UUID organization, UUID task, Proposal proposal, JavaProposalSyntax.Result result)
@@ -295,20 +434,19 @@ class CodeSourceSnapshots {
         }
     }
 
-    private void lockTaskRepository(UUID organization, UUID task, UUID repository) {
-        if (db.queryForList("""
-                SELECT id FROM engineering_task
+    private String lockTaskRepository(UUID organization, UUID task, UUID repository) {
+        return db.queryForList("""
+                SELECT status FROM engineering_task
                 WHERE organization_id = ? AND id = ? AND repository_id = ? AND mode = 'JIRA'
                 FOR NO KEY UPDATE
-                """, UUID.class, organization, task, repository).isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "GitHub task repository changed");
-        }
+                """, String.class, organization, task, repository).stream().findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "GitHub task repository changed"));
     }
 
     @Transactional
-    public int reserveClaudeRequest(UUID organization, UUID task, UUID repository, String actor) {
+    public int reserveClaudeRequest(UUID organization, UUID task, UUID repository, String actor, Integer attempt) {
         lockTaskRepository(organization, task, repository);
-        checkAutomaticReservation(organization, task, Provider.CLAUDE, actor);
+        reserveAutomaticModelRequest(organization, task, Provider.CLAUDE, attempt);
         int reserved = db.query("""
                 UPDATE jira_issue_inbox i SET claude_request_count = i.claude_request_count + 1
                 FROM engineering_task t
@@ -337,9 +475,9 @@ class CodeSourceSnapshots {
     }
 
     @Transactional
-    public void reserveModelRequest(UUID organization, UUID task, UUID repository, String actor, Provider provider) {
+    public void reserveModelRequest(UUID organization, UUID task, UUID repository, String actor, Provider provider, Integer attempt) {
         lockTaskRepository(organization, task, repository);
-        checkAutomaticReservation(organization, task, provider, actor);
+        reserveAutomaticModelRequest(organization, task, provider, attempt);
         if (provider == Provider.CLAUDE) throw new IllegalArgumentException("Claude uses numbered reservations");
         String column = requestCountColumn(provider);
         int updated = db.update("""
@@ -352,8 +490,21 @@ class CodeSourceSnapshots {
         audit.record(organization, actor, provider.name() + "_CODE_REQUEST_RESERVED", task.toString(), provider.name());
     }
 
-    private void checkAutomaticReservation(UUID organization, UUID task, Provider provider, String actor) {
-        if (!JiraCodeProposalQueue.AUDIT_ACTOR.equals(actor)) return;
+    private void reserveAutomaticModelRequest(UUID organization, UUID task, Provider provider, Integer attempt) {
+        if (attempt == null) return;
+        checkAutomaticJob(organization, task, provider, attempt);
+        int reserved = db.update("""
+                UPDATE jira_code_proposal_job SET model_request_reserved = true
+                WHERE organization_id = ? AND task_id = ? AND provider = ? AND status = 'RUNNING' AND attempt_count = ?
+                    AND model_request_reserved IS FALSE
+                    AND started_at >= now() - make_interval(secs => ?)
+                """, organization, task, provider.name(), attempt, AutomaticProposalRecovery.MAX_RUNNING_TIME.toSeconds());
+        if (reserved != 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Automatic model request already reserved or expired");
+        }
+    }
+
+    private void checkAutomaticJob(UUID organization, UUID task, Provider provider, int attempt) {
         var allowed = db.queryForList("""
                 SELECT name FROM organization_configuration
                 WHERE organization_id = ? AND kind = 'policies' AND value = 'ALLOW'
@@ -367,8 +518,8 @@ class CodeSourceSnapshots {
                 SELECT j.task_id FROM jira_code_proposal_job j JOIN engineering_task t
                     ON (t.organization_id, t.id) = (j.organization_id, j.task_id)
                 WHERE j.organization_id = ? AND j.task_id = ? AND j.provider = ?
-                    AND j.status = 'RUNNING' AND t.status = 'QUEUED'
-                """, UUID.class, organization, task, provider.name()).isEmpty()) {
+                    AND j.status = 'RUNNING' AND t.status = 'QUEUED' AND j.attempt_count = ?
+                """, UUID.class, organization, task, provider.name(), attempt).isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Automatic code proposal is no longer active");
         }
     }
@@ -405,7 +556,7 @@ class CodeSourceSnapshots {
         return new RequestQuota(limit, Math.max(0, limit - used));
     }
 
-    private static String requestCountColumn(Provider provider) {
+    static String requestCountColumn(Provider provider) {
         return switch (provider) {
             case CLAUDE -> "claude_request_count";
             case OPENAI -> "openai_request_count";
@@ -418,12 +569,17 @@ class CodeSourceSnapshots {
 
     Map<String, Object> automaticJob(UUID organization, UUID task) {
         return db.queryForList("""
-                SELECT provider, CASE WHEN status = 'RUNNING' AND started_at < now() - interval '10 minutes'
+                SELECT provider, ?::integer AS max_attempts, CASE WHEN status = 'RUNNING' AND started_at < now() - make_interval(secs => ?)
                     THEN 'INTERRUPTED' ELSE status END AS status, snapshot_id, proposal_id,
-                    attempt_count, failure_reason, status = 'FAILED' AND attempt_count < 3
-                        AND failure_reason IS DISTINCT FROM 'QUOTA_EXHAUSTED' AS retry_eligible
+                    attempt_count, failure_reason, model_request_reserved, started_at, finished_at,
+                    CASE WHEN status = 'QUEUED' AND attempt_count > 0 THEN queued_at END AS retry_available_at,
+                    status = 'FAILED' AND attempt_count < ?
+                        AND failure_reason IS DISTINCT FROM 'QUOTA_EXHAUSTED'
+                        AND (failure_reason IS DISTINCT FROM ? OR model_request_reserved IS FALSE) AS retry_eligible
                 FROM jira_code_proposal_job WHERE organization_id = ? AND task_id = ?
-                """, organization, task).stream().findFirst().orElseGet(() -> Map.of("status", "NOT_QUEUED"));
+                """, AutomaticProposalRecovery.MAX_ATTEMPTS, AutomaticProposalRecovery.MAX_RUNNING_TIME.toSeconds(),
+                AutomaticProposalRecovery.MAX_ATTEMPTS, AutomaticProposalRecovery.INTERRUPTED,
+                organization, task).stream().findFirst().orElseGet(() -> Map.of("status", "NOT_QUEUED"));
     }
 
     Snapshot read(UUID organization, UUID task, UUID repository, UUID id) {

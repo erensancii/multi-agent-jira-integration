@@ -111,6 +111,98 @@
           "legendFormat": "{{state}}"
         }
       ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Automatic code proposal jobs by state",
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "agentcontrol_jira_proposal_jobs",
+          "legendFormat": "{{state}}"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "agentcontrol-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Automatic code proposal interruptions",
+      "gridPos": {
+        "x": 0,
+        "y": 34,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "agentcontrol_jira_proposal_expired",
+          "legendFormat": "Awaiting recovery"
+        },
+        {
+          "refId": "B",
+          "expr": "agentcontrol_jira_proposal_interrupted",
+          "legendFormat": "Failed after interruption"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "agentcontrol-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Reserved model requests by provider",
+      "gridPos": {
+        "x": 12,
+        "y": 34,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "agentcontrol_jira_model_requests_reserved",
+          "legendFormat": "{{provider}}"
+        }
+      ],
+      "datasource": {
+        "type": "prometheus",
+        "uid": "agentcontrol-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      }
     }
   ]
 }

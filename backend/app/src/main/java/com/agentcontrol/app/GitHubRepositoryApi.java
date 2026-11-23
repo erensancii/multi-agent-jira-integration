@@ -1,5 +1,6 @@
 package com.agentcontrol.app;
 
+import com.agentcontrol.core.task.ProposalSourcePath;
 import com.agentcontrol.app.organization.application.OrganizationAccess;
 
 import com.agentcontrol.core.DocumentationProposal;
@@ -7,6 +8,7 @@ import com.agentcontrol.core.ExecutionArtifact;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.io.IOException;
@@ -28,6 +30,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -100,7 +103,7 @@ class GitHubRepositoryApi {
         this.automaticQueue = automaticQueue;
         this.automaticProposalsEnabled = automaticProposalsEnabled;
         this.automaticProvider = automaticProvider;
-        if (!codeSourcePath.isEmpty() && !GitHubReadClient.validSourcePath(codeSourcePath)) {
+        if (!codeSourcePath.isEmpty() && !ProposalSourcePath.isValid(codeSourcePath)) {
             throw new IllegalArgumentException("Invalid GitHub code source path");
         }
         this.codeSourcePath = codeSourcePath;
@@ -144,6 +147,7 @@ class GitHubRepositoryApi {
                 Map.entry("snapshots", codeSnapshots.list(organizationId, taskId, repository)),
                 Map.entry("automaticJob", codeSnapshots.automaticJob(organizationId, taskId)),
                 Map.entry("captureEnabled", !codeSourcePath.isEmpty()),
+                Map.entry("configuredSourcePath", codeSourcePath),
                 Map.entry("claudeEnabled", codeModel.getIfAvailable() != null),
                 Map.entry("openAiEnabled", openAiCodeModel.getIfAvailable() != null
                         && policyAllows(organizationId, "GENERATE_OPENAI_CODE_PROPOSAL")),
@@ -173,7 +177,7 @@ class GitHubRepositoryApi {
         var snapshot = codeSnapshot(actor, organizationId, taskId, snapshotId);
         var identity = CodeSourceSnapshots.Provider.valueOf(provider.toUpperCase(java.util.Locale.ROOT));
         checkPolicy(organizationId, "GENERATE_" + identity.name() + "_CODE_PROPOSAL");
-        return requestModelProposal(actor, organizationId, taskId, snapshot, identity);
+        return requestModelProposal(actor, organizationId, taskId, snapshot, identity, null);
     }
 
     private CodeProposalModel proposalModel(CodeSourceSnapshots.Provider identity) {
@@ -186,14 +190,14 @@ class GitHubRepositoryApi {
     }
 
     private CodeSourceSnapshots.Proposal requestModelProposal(Principal actor, UUID organizationId, UUID taskId,
-            CodeSourceSnapshots.Snapshot snapshot, CodeSourceSnapshots.Provider identity) {
+            CodeSourceSnapshots.Snapshot snapshot, CodeSourceSnapshots.Provider identity, Integer attempt) {
         var model = proposalModel(identity);
         if (model == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Code proposal provider is disabled");
         String description = proposalDescription(organizationId, taskId, snapshot);
-        codeSnapshots.reserveModelRequest(organizationId, taskId, repository, actor.getName(), identity);
+        codeSnapshots.reserveModelRequest(organizationId, taskId, repository, actor.getName(), identity, attempt);
         try {
             return saveGeneratedProposal(organizationId, taskId, snapshot.id(),
-                    identity, model.model(), model.propose(description, snapshot.path(), snapshot.content()), actor.getName());
+                    identity, model.model(), model.propose(description, snapshot.path(), snapshot.content()), actor.getName(), attempt);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Code proposal interrupted");
@@ -224,7 +228,8 @@ class GitHubRepositoryApi {
         return codeSnapshots.automaticJob(organizationId, taskId);
     }
 
-    CodeSourceSnapshots.Proposal generateQueuedProposal(UUID organizationId, UUID taskId, CodeSourceSnapshots.Provider provider) {
+    CodeSourceSnapshots.Proposal generateQueuedProposal(UUID organizationId, JiraCodeProposalQueue.Claim claim, CodeSourceSnapshots.Provider provider) {
+        UUID taskId = claim.taskId();
         String actor = JiraCodeProposalQueue.AUDIT_ACTOR;
         checkPolicy(organizationId, "AUTO_GENERATE_JIRA_CODE_PROPOSAL");
         checkPolicy(organizationId, "GENERATE_" + provider.name() + "_CODE_PROPOSAL");
@@ -242,9 +247,9 @@ class GitHubRepositoryApi {
             var claude = codeModel.getIfAvailable();
             if (claude == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Claude proposals are disabled");
             return requestClaudeProposal(() -> actor, organizationId, taskId, snapshot, claude,
-                    proposalDescription(organizationId, taskId, snapshot));
+                    proposalDescription(organizationId, taskId, snapshot), claim.attempt());
         }
-        return requestModelProposal(() -> actor, organizationId, taskId, snapshot, provider);
+        return requestModelProposal(() -> actor, organizationId, taskId, snapshot, provider, claim.attempt());
     }
 
     @GetMapping(value = "/api/organizations/{organizationId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal",
@@ -277,13 +282,11 @@ class GitHubRepositoryApi {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Claude code proposals are disabled");
         }
         String description = proposalDescription(organizationId, taskId, snapshot);
-        return requestClaudeProposal(actor, organizationId, taskId, snapshot, provider, description);
+        return requestClaudeProposal(actor, organizationId, taskId, snapshot, provider, description, null);
     }
 
     private String proposalDescription(UUID organizationId, UUID taskId, CodeSourceSnapshots.Snapshot snapshot) {
-        if (!snapshot.path().equals(codeSourcePath)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Source path is no longer configured");
-        }
+        requireConfiguredSource(snapshot);
         var task = db.queryForList("""
                 SELECT issue_description FROM engineering_task
                 WHERE organization_id = ? AND id = ? AND repository_id = ? AND mode = 'JIRA'
@@ -299,15 +302,15 @@ class GitHubRepositoryApi {
     }
 
     private CodeSourceSnapshots.Proposal requestClaudeProposal(Principal actor, UUID organizationId, UUID taskId,
-            CodeSourceSnapshots.Snapshot snapshot, ClaudeCodeProposal provider, String description) {
-        int reservation = codeSnapshots.reserveClaudeRequest(organizationId, taskId, repository, actor.getName());
+            CodeSourceSnapshots.Snapshot snapshot, ClaudeCodeProposal provider, String description, Integer attempt) {
+        int reservation = codeSnapshots.reserveClaudeRequest(organizationId, taskId, repository, actor.getName(), attempt);
         try {
             var result = provider.propose(description, snapshot.path(), snapshot.content());
             if (result.usage() != null) {
                 codeSnapshots.recordClaudeUsage(organizationId, taskId, reservation, provider.model(), result.usage());
             }
             return saveGeneratedProposal(organizationId, taskId, snapshot.id(),
-                    CodeSourceSnapshots.Provider.CLAUDE, provider.model(), result.replacement(), actor.getName());
+                    CodeSourceSnapshots.Provider.CLAUDE, provider.model(), result.replacement(), actor.getName(), attempt);
         } catch (IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "Jira description or source is unsuitable for a proposal");
         } catch (ClaudeCodeProposal.UnusableResponse failure) {
@@ -324,9 +327,9 @@ class GitHubRepositoryApi {
     }
 
     private CodeSourceSnapshots.Proposal saveGeneratedProposal(UUID organizationId, UUID taskId, UUID snapshotId,
-            CodeSourceSnapshots.Provider provider, String model, String replacement, String actor) {
-        if (JiraCodeProposalQueue.AUDIT_ACTOR.equals(actor)) {
-            return codeSnapshots.saveAutomaticProposal(organizationId, taskId, repository, snapshotId, provider, model, replacement);
+            CodeSourceSnapshots.Provider provider, String model, String replacement, String actor, Integer attempt) {
+        if (attempt != null) {
+            return codeSnapshots.saveAutomaticProposal(organizationId, taskId, repository, snapshotId, provider, model, replacement, attempt);
         }
         return codeSnapshots.saveProposal(organizationId, taskId, repository, snapshotId, provider, model, replacement, actor);
     }
@@ -352,6 +355,28 @@ class GitHubRepositoryApi {
                 input.replacementSha256(), input.decision(), actor.getName());
     }
 
+    @GetMapping(value = "/api/organizations/{organizationId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal/{proposalId}/acceptance-evidence", headers = "X-AgentControl=1")
+    List<Map<String, Object>> codeAcceptanceEvidence(Principal actor, @PathVariable UUID organizationId,
+            @PathVariable UUID taskId, @PathVariable UUID snapshotId, @PathVariable UUID proposalId) {
+        var proposal = codeProposal(actor, organizationId, taskId, snapshotId, proposalId);
+        return codeSnapshots.acceptanceEvidence(organizationId, taskId, proposal);
+    }
+
+    @PutMapping(value = "/api/organizations/{organizationId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal/{proposalId}/acceptance-evidence/{criterion}", headers = "X-AgentControl=1")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void recordCodeAcceptanceEvidence(Principal actor, @PathVariable UUID organizationId, @PathVariable UUID taskId,
+            @PathVariable UUID snapshotId, @PathVariable UUID proposalId, @PathVariable int criterion,
+            @Valid @RequestBody CodeAcceptanceInput input) {
+        access.require(actor.getName(), organizationId, REVIEW);
+        var proposal = codeProposal(actor, organizationId, taskId, snapshotId, proposalId);
+        codeSnapshots.recordAcceptanceEvidence(organizationId, taskId, repository, proposal, criterion,
+                input.replacementSha256(), input.result(), input.evidence(), actor.getName());
+    }
+
+    record CodeAcceptanceInput(@NotNull @Pattern(regexp = "[a-f0-9]{64}") String replacementSha256,
+                               @NotNull @Pattern(regexp = "PASS|FAIL|NOT_VERIFIED") String result,
+                               @NotBlank @Size(max = 1000) String evidence) {}
+
     record CodeReviewInput(@NotNull @Pattern(regexp = "[a-f0-9]{64}") String replacementSha256,
                            @NotNull @Pattern(regexp = "APPROVED|REJECTED") String decision) {}
 
@@ -361,6 +386,7 @@ class GitHubRepositoryApi {
             @PathVariable UUID taskId, @PathVariable UUID snapshotId, @PathVariable UUID proposalId) {
         access.require(actor.getName(), organizationId, PROPOSE);
         var snapshot = codeSnapshot(actor, organizationId, taskId, snapshotId);
+        requireConfiguredSource(snapshot);
         var proposal = codeSnapshots.readProposal(organizationId, taskId, repository, snapshotId, proposalId);
         if (codeMirror == null) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GitHub code mirror is not configured");
@@ -396,6 +422,7 @@ class GitHubRepositoryApi {
             @PathVariable UUID taskId, @PathVariable UUID snapshotId, @PathVariable UUID proposalId) {
         access.require(actor.getName(), organizationId, PROPOSE);
         var snapshot = codeSnapshot(actor, organizationId, taskId, snapshotId);
+        requireConfiguredSource(snapshot);
         checkPolicy(organizationId, "RUN_CODE_PROPOSAL_TESTS");
         var proposal = codeSnapshots.readProposal(organizationId, taskId, repository, snapshotId, proposalId);
         if (codeMirror == null || !proposalTestsEnabled) {
@@ -424,6 +451,12 @@ class GitHubRepositoryApi {
         }
     }
 
+    private void requireConfiguredSource(CodeSourceSnapshots.Snapshot snapshot) {
+        if (!snapshot.path().equals(codeSourcePath)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Source path is no longer configured");
+        }
+    }
+
     private void verifyPinnedSource(UUID organizationId, CodeSourceSnapshots.Snapshot snapshot)
             throws InterruptedException {
         try {
@@ -444,14 +477,17 @@ class GitHubRepositoryApi {
     CodePublicationReadiness codePublicationReadiness(Principal actor, @PathVariable UUID organizationId,
             @PathVariable UUID taskId, @PathVariable UUID snapshotId, @PathVariable UUID proposalId) {
         var snapshot = codeSnapshot(actor, organizationId, taskId, snapshotId);
+        requireConfiguredSource(snapshot);
         var proposal = codeSnapshots.readProposal(organizationId, taskId, repository, snapshotId, proposalId);
         try {
             var head = github.head(scopedUrl(organizationId, repository));
             return new CodePublicationReadiness(proposal.id(), proposal.replacementSha256(),
                     snapshot.commitSha(), head.sha(), proposal.changed(), "APPROVED".equals(proposal.reviewDecision()),
-                    proposal.mavenTest() != null && "PASSED".equals(proposal.mavenTest().status()),
+                    proposal.mavenTest() != null && "PASSED".equals(proposal.mavenTest().status())
+                            && snapshot.commitSha().equals(proposal.mavenTest().commitSha()),
                     snapshot.repository().equalsIgnoreCase(head.repository())
-                            && snapshot.branch().equals(head.branch()) && snapshot.commitSha().equals(head.sha()));
+                            && snapshot.branch().equals(head.branch()) && snapshot.commitSha().equals(head.sha()),
+                    codeSnapshots.acceptanceReadiness(organizationId, taskId, proposal));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GitHub branch check interrupted");
@@ -461,7 +497,8 @@ class GitHubRepositoryApi {
     }
 
     record CodePublicationReadiness(UUID proposalId, String replacementSha256, String baseCommitSha, String currentCommitSha,
-                                    boolean changed, boolean approved, boolean mavenPassed, boolean baseCurrent) {}
+                                    boolean changed, boolean approved, boolean mavenPassed, boolean baseCurrent,
+                                    CodeSourceSnapshots.AcceptanceReadiness acceptance) {}
 
     @GetMapping(value = "/api/organizations/{organizationId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal/{proposalId}/publication",
             headers = "X-AgentControl=1")
@@ -486,14 +523,38 @@ class GitHubRepositoryApi {
         try {
             var pull = new GitHubReadClient.PublishedPull(snapshot.repository(), pullRequest,
                     GitHubReadClient.codePublicationBranch(proposalId), snapshot.branch(), commit);
+            var startedAt = codeSnapshots.publicationObservationStartedAt();
             var observation = github.observe(scopedUrl(organizationId, repository), pull);
-            codeSnapshots.observePublication(organizationId, taskId, proposal, commit, observation.status());
+            codeSnapshots.observePublication(organizationId, taskId, proposal, commit, startedAt, observation);
             return codeSnapshots.publication(organizationId, taskId, proposal);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GitHub publication check interrupted");
         } catch (IOException | GeneralSecurityException failure) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "The code pull request state could not be verified");
+        }
+    }
+
+    @PostMapping(value = "/api/organizations/{organizationId}/tasks/{taskId}/github-code-source/{snapshotId}/proposal/{proposalId}/publication/checks",
+            headers = "X-AgentControl=1")
+    Map<String, Object> observeCodeChecks(Principal actor, @PathVariable UUID organizationId,
+            @PathVariable UUID taskId, @PathVariable UUID snapshotId, @PathVariable UUID proposalId) {
+        var proposal = codeProposal(actor, organizationId, taskId, snapshotId, proposalId);
+        checkPolicy(organizationId, "READ_GITHUB_PUBLICATION");
+        var publication = codeSnapshots.publication(organizationId, taskId, proposal);
+        if (!"POSTED".equals(publication.get("status")) || !(publication.get("commit_sha") instanceof String commit)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "A confirmed code pull request is required");
+        }
+        try {
+            var startedAt = codeSnapshots.publicationObservationStartedAt();
+            var checks = github.checks(scopedUrl(organizationId, repository), commit);
+            codeSnapshots.observeChecks(organizationId, taskId, proposal, commit, startedAt, checks);
+            return codeSnapshots.publication(organizationId, taskId, proposal);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GitHub CI check interrupted");
+        } catch (IOException | GeneralSecurityException failure) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "GitHub CI checks could not be verified");
         }
     }
 
@@ -505,6 +566,7 @@ class GitHubRepositoryApi {
         if (!publicationEnabled) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "GitHub publication disabled");
         access.require(actor.getName(), organizationId, PUBLISH);
         var snapshot = codeSnapshot(actor, organizationId, taskId, snapshotId);
+        requireConfiguredSource(snapshot);
         checkPolicy(organizationId, commitOnly ? "COMMIT_GITHUB_CODE_PROPOSAL" : "PUBLISH_GITHUB_CODE_PROPOSAL");
         var proposal = codeSnapshots.readProposal(organizationId, taskId, repository, snapshotId, proposalId);
         String url = scopedUrl(organizationId, repository);
@@ -544,8 +606,9 @@ class GitHubRepositoryApi {
         try {
             var target = new GitHubReadClient.ReconciliationTarget(snapshot.repository(),
                     GitHubReadClient.codePublicationBranch(proposalId), snapshot.branch(), commit);
+            var startedAt = codeSnapshots.publicationObservationStartedAt();
             github.reconcileCode(scopedUrl(organizationId, repository), target).ifPresent(pull ->
-                    codeSnapshots.reconcilePublication(organizationId, taskId, proposal, commit, pull.url()));
+                    codeSnapshots.reconcilePublication(organizationId, taskId, proposal, startedAt, pull, actor.getName()));
             return codeSnapshots.publication(organizationId, taskId, proposal);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

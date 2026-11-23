@@ -20,10 +20,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -50,16 +53,92 @@ class PostgresWorkflowTest {
                 """, String.class, organizationId, username).stream().findFirst()
                 .map(com.agentcontrol.core.organization.OrganizationRole::valueOf));
     }
-    @Test
-    void migratesAndRunsJiraTasksAndPublicationReviewsWithRealTransactions() {
+    private static PGSimpleDataSource testDataSource(String schema) {
         var datasource = new PGSimpleDataSource();
         datasource.setURL(System.getenv("AGENTCONTROL_TEST_POSTGRES_URL"));
         String user = System.getenv("AGENTCONTROL_TEST_POSTGRES_USER");
         String password = System.getenv("AGENTCONTROL_TEST_POSTGRES_PASSWORD");
         if (user != null) datasource.setUser(user);
         if (password != null) datasource.setPassword(password);
-        String schema = "agentcontrol_test_" + UUID.randomUUID().toString().replace("-", "");
         datasource.setCurrentSchema(schema);
+        return datasource;
+    }
+
+    @Test
+    void upgradesExistingDeliveryAndTestEvidenceFromVersion72() {
+        String schema = "agentcontrol_test_" + UUID.randomUUID().toString().replace("-", "");
+        var datasource = testDataSource(schema);
+        var flyway = Flyway.configure().dataSource(datasource).schemas(schema).defaultSchema(schema)
+                .cleanDisabled(false).load();
+        try {
+            var old = Flyway.configure().dataSource(datasource).schemas(schema).defaultSchema(schema)
+                    .target("72").load();
+            old.migrate();
+            assertEquals("72", old.info().current().getVersion().getVersion());
+            var db = new JdbcTemplate(datasource);
+            UUID org = UUID.randomUUID();
+            UUID task = UUID.randomUUID();
+            UUID repository = UUID.randomUUID();
+            UUID source = UUID.randomUUID();
+            UUID proposal = UUID.randomUUID();
+            db.update("INSERT INTO organization (id, name) VALUES (?, 'Upgrade fixture')", org);
+            db.update("""
+                    INSERT INTO jira_issue_inbox (organization_id, issue_id, issue_key, project_key, jira_event)
+                    VALUES (?, '19901', 'UPGRADE-1', 'UPGRADE', 'jira:issue_created')
+                    """, org);
+            db.update("""
+                    INSERT INTO engineering_task (organization_id, id, issue_key, mode, status, jira_issue_id,
+                        repository_id, repository_name)
+                    VALUES (?, ?, 'UPGRADE-1', 'JIRA', 'QUEUED', '19901', ?, 'Upgrade repository')
+                    """, org, task, repository);
+            db.update("""
+                    INSERT INTO jira_code_proposal_job (organization_id, task_id, provider, status, started_at, attempt_count)
+                    VALUES (?, ?, 'GEMINI', 'RUNNING', now(), 1)
+                    """, org, task);
+            db.update("""
+                    INSERT INTO task_code_source_snapshot (organization_id, task_id, id, repository_id, repository_name,
+                        branch, file_path, commit_sha, blob_sha, content, captured_by)
+                    VALUES (?, ?, ?, ?, 'example/project', 'main', 'Example.java', ?, ?, 'before', 'operator')
+                    """, org, task, source, repository, "a".repeat(40), "b".repeat(40));
+            db.update("""
+                    INSERT INTO task_code_proposal (organization_id, task_id, snapshot_id, id, model, replacement,
+                        replacement_sha256, requested_by, maven_test_status, maven_test_sha256, maven_test_at, maven_test_by)
+                    VALUES (?, ?, ?, ?, 'fixture', 'after', ?, 'operator', 'PASSED', ?, now(), 'tester')
+                    """, org, task, source, proposal, "c".repeat(64), "c".repeat(64));
+
+            db.update("""
+                    INSERT INTO jira_result_comment (organization_id, task_id, cloud_id, requested_by, status,
+                        delivery_kind, delivery_id, pull_request, finished_at, provider_comment_id)
+                    VALUES (?, ?, ?, 'operator', 'POSTED', 'PUBLICATION', ?,
+                        'https://github.com/example/project/pull/17', now(), '12345')
+                    """, org, task, UUID.randomUUID(), proposal);
+
+            flyway.migrate();
+            flyway.validate();
+            assertTrue(flyway.info().current().getVersion().compareTo(
+                    MigrationVersion.fromVersion("79")) >= 0);
+            var job = db.queryForMap("SELECT status, model_request_reserved FROM jira_code_proposal_job WHERE task_id = ?", task);
+            assertEquals("RUNNING", job.get("status"));
+            assertNull(job.get("model_request_reserved"));
+            var result = db.queryForMap("SELECT maven_test_status, maven_test_commit_sha FROM task_code_proposal WHERE id = ?", proposal);
+            assertEquals("PASSED", result.get("maven_test_status"));
+            assertNull(result.get("maven_test_commit_sha"));
+            var comment = db.queryForMap("""
+                    SELECT provider_comment_id, published_commit_sha, checks_state
+                    FROM jira_result_comment WHERE task_id = ?
+                    """, task);
+            assertEquals("12345", comment.get("provider_comment_id"));
+            assertNull(comment.get("published_commit_sha"));
+            assertNull(comment.get("checks_state"));
+        } finally {
+            flyway.clean();
+        }
+    }
+
+    @Test
+    void migratesAndRunsJiraTasksAndPublicationReviewsWithRealTransactions() throws Exception {
+        String schema = "agentcontrol_test_" + UUID.randomUUID().toString().replace("-", "");
+        var datasource = testDataSource(schema);
         var flyway = Flyway.configure().dataSource(datasource).schemas(schema).defaultSchema(schema)
                 .cleanDisabled(false).load();
         String isolation = "true".equals(System.getenv("AGENTCONTROL_TEST_DOCKER")) ? "DOCKER" : "IN_PROCESS";
@@ -319,7 +398,7 @@ class PostgresWorkflowTest {
         }
     }
 
-    private static void exerciseWorkflow(AnnotationConfigApplicationContext context, String isolation) {
+    private static void exerciseWorkflow(AnnotationConfigApplicationContext context, String isolation) throws Exception {
         var db = context.getBean(JdbcTemplate.class);
         var intake = context.getBean(JiraIntake.class);
         var assignment = context.getBean(JiraTaskAssignment.class);
@@ -529,8 +608,8 @@ class PostgresWorkflowTest {
             metrics.close();
         }
 
-        verifyCodeSnapshots(context.getBean(CodeSourceSnapshots.class), org, foreignOrg, task, repository);
-        var codeQueue = new JiraCodeProposalQueue(db);
+        verifyCodeSnapshots(db, context.getBean(CodeSourceSnapshots.class), org, foreignOrg, task, repository);
+        var codeQueue = new JiraCodeProposalQueue(db, context.getBean(JpaTransactionManager.class));
         intake.mapProject(org, "AUTO", repository);
         intake.receive(org, "59001", "AUTO-1", "AUTO", "jira:issue_created", null, 2, "Update greeting",
                 "Acceptance criteria:\n- The greeting includes the product name");
@@ -553,17 +632,41 @@ class PostgresWorkflowTest {
         db.update("UPDATE organization_configuration SET value = 'DENY' WHERE organization_id = ? AND kind = 'policies' AND name = 'AUTO_GENERATE_JIRA_CODE_PROPOSAL'", org);
         assertTrue(codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).isEmpty());
         db.update("UPDATE organization_configuration SET value = 'ALLOW' WHERE organization_id = ? AND kind = 'policies' AND name = 'AUTO_GENERATE_JIRA_CODE_PROPOSAL'", org);
-        UUID claimedTask = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        intake.receive(org, "59007", "AUTO-7", "AUTO", "jira:issue_created", null, 4, "Update sidebar",
+                "Acceptance criteria:\n- The sidebar includes the product name");
+        assertEquals(1, codeQueue.enqueue(org, repository, CodeSourceSnapshots.Provider.GEMINI));
+        db.update("""
+                UPDATE jira_code_proposal_job SET queued_at = now() - interval '1 second'
+                WHERE organization_id = ? AND task_id IN (
+                    SELECT id FROM engineering_task WHERE organization_id = ? AND issue_key IN ('AUTO-1', 'AUTO-7'))
+                """, org, org);
+        db.update("""
+                UPDATE jira_code_proposal_job SET queued_at = now() - interval '1 minute'
+                WHERE organization_id = ? AND task_id = (
+                    SELECT id FROM engineering_task WHERE organization_id = ? AND issue_key = 'AUTO-7')
+                """, org, org);
+        var claim = claimWithTwoWorkers(codeQueue, org, repository);
+        UUID claimedTask = claim.taskId();
         assertEquals("AUTO-1", db.queryForObject("SELECT issue_key FROM engineering_task WHERE organization_id = ? AND id = ?",
                 String.class, org, claimedTask));
         assertTrue(codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).isEmpty());
+        UUID waitingProposalTask = db.queryForObject("SELECT id FROM engineering_task WHERE organization_id = ? AND issue_key = 'AUTO-7'",
+                UUID.class, org);
+        assignment.cancel(org, waitingProposalTask, "operator");
+        assertEquals(0, codeQueue.cancelIneligible(org, repository));
         assertFalse(codeQueue.retryFailed(org, claimedTask, repository, CodeSourceSnapshots.Provider.GEMINI));
         for (int attempt = 2; attempt <= 3; attempt++) {
-            codeQueue.fail(org, claimedTask, JiraCodeProposalQueue.Failure.UPSTREAM_ERROR);
+            codeQueue.fail(org, claim, JiraCodeProposalQueue.Failure.UPSTREAM_ERROR);
             assertFalse(codeQueue.retryFailed(foreignOrg, claimedTask, repository, CodeSourceSnapshots.Provider.GEMINI));
             assertTrue(codeQueue.retryFailed(org, claimedTask, repository, CodeSourceSnapshots.Provider.GEMINI));
             assertFalse(codeQueue.retryFailed(org, claimedTask, repository, CodeSourceSnapshots.Provider.GEMINI));
-            assertEquals(claimedTask, codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow());
+            var previousClaim = claim;
+            claim = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+            assertEquals(claimedTask, claim.taskId());
+            codeQueue.fail(org, previousClaim, JiraCodeProposalQueue.Failure.UPSTREAM_ERROR);
+            assertEquals("RUNNING", db.queryForObject(
+                    "SELECT status FROM jira_code_proposal_job WHERE organization_id = ? AND task_id = ?",
+                    String.class, org, claimedTask));
         }
         var codeSnapshots = context.getBean(CodeSourceSnapshots.class);
         assertEquals("RUNNING", codeSnapshots.automaticJob(org, claimedTask).get("status"));
@@ -590,7 +693,7 @@ class PostgresWorkflowTest {
         assertEquals("COMPLETED", codeSnapshots.automaticJob(org, claimedTask).get("status"));
         assertEquals(savedAutomatic.id(), codeSnapshots.automaticJob(org, claimedTask).get("proposal_id"));
         assertThrows(ResponseStatusException.class, () -> codeSnapshots.saveAutomaticProposal(org, claimedTask, repository,
-                recoveredSource.id(), CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int rolledBack; }"));
+                recoveredSource.id(), CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int rolledBack; }", 3));
         assertEquals(2, codeSnapshots.proposals(org, claimedTask, repository, recoveredSource.id()).size());
         intake.receive(org, "59003", "AUTO-3", "AUTO", "jira:issue_created", null, 2, "Update label",
                 "Acceptance criteria:\n- The label includes the product name");
@@ -599,12 +702,13 @@ class PostgresWorkflowTest {
                 UUID.class, org);
         assignment.cancel(org, cancelledTask, "operator");
         assertTrue(codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).isEmpty());
-        assertEquals(1, codeQueue.cancelIneligible(org, repository));
+        assertEquals(0, codeQueue.cancelIneligible(org, repository));
         assertEquals("CANCELLED", codeSnapshots.automaticJob(org, cancelledTask).get("status"));
         intake.receive(org, "59004", "AUTO-4", "AUTO", "jira:issue_created", null, 2, "Update caption",
                 "Acceptance criteria:\n- The caption includes the product name");
         codeQueue.enqueue(org, repository, CodeSourceSnapshots.Provider.GEMINI);
-        UUID runningTask = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        var runningClaim = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        UUID runningTask = runningClaim.taskId();
         assertEquals("AUTO-4", db.queryForObject("SELECT issue_key FROM engineering_task WHERE organization_id = ? AND id = ?",
                 String.class, org, runningTask));
         var runningSource = codeSnapshots.capture(org, runningTask, repository, recoveredSource.path(),
@@ -613,25 +717,39 @@ class PostgresWorkflowTest {
         db.update("UPDATE organization_configuration SET value = 'DENY' WHERE organization_id = ? AND kind = 'policies' AND name = 'GENERATE_GEMINI_CODE_PROPOSAL'", org);
         assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class, () ->
                 codeSnapshots.reserveModelRequest(org, runningTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
-                        CodeSourceSnapshots.Provider.GEMINI)).getStatusCode());
+                        CodeSourceSnapshots.Provider.GEMINI, runningClaim.attempt())).getStatusCode());
         assertEquals(3, codeSnapshots.requestQuota(org, runningTask, repository, CodeSourceSnapshots.Provider.GEMINI).remaining());
         db.update("UPDATE organization_configuration SET value = 'ALLOW' WHERE organization_id = ? AND kind = 'policies' AND name = 'GENERATE_GEMINI_CODE_PROPOSAL'", org);
         codeSnapshots.reserveModelRequest(org, runningTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
-                CodeSourceSnapshots.Provider.GEMINI);
-        assertEquals(2, codeSnapshots.requestQuota(org, runningTask, repository, CodeSourceSnapshots.Provider.GEMINI).remaining());
-        assignment.cancel(org, runningTask, "operator");
+                CodeSourceSnapshots.Provider.GEMINI, runningClaim.attempt());
         assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () ->
                 codeSnapshots.reserveModelRequest(org, runningTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
-                        CodeSourceSnapshots.Provider.GEMINI)).getStatusCode());
+                        CodeSourceSnapshots.Provider.GEMINI, runningClaim.attempt())).getStatusCode());
+        assertEquals(true, codeSnapshots.automaticJob(org, runningTask).get("model_request_reserved"));
+        assertEquals(2, codeSnapshots.requestQuota(org, runningTask, repository, CodeSourceSnapshots.Provider.GEMINI).remaining());
+        assignment.cancel(org, runningTask, "operator");
+        assertEquals("CANCELLED", codeSnapshots.automaticJob(org, runningTask).get("status"));
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () ->
+                codeSnapshots.reserveModelRequest(org, runningTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
+                        CodeSourceSnapshots.Provider.GEMINI, runningClaim.attempt())).getStatusCode());
         assertThrows(ResponseStatusException.class, () -> codeSnapshots.saveAutomaticProposal(org, runningTask, repository,
-                runningSource.id(), CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int late; }"));
-        codeQueue.fail(org, runningTask, JiraCodeProposalQueue.Failure.TASK_NOT_ELIGIBLE);
+                runningSource.id(), CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int late; }", runningClaim.attempt()));
+        codeQueue.fail(org, runningClaim, JiraCodeProposalQueue.Failure.TASK_NOT_ELIGIBLE);
         assertEquals("CANCELLED", codeSnapshots.automaticJob(org, runningTask).get("status"));
         assertTrue(codeSnapshots.proposals(org, runningTask, repository, runningSource.id()).isEmpty());
+        var cancelledProposal = codeSnapshots.saveProposal(org, runningTask, repository, runningSource.id(),
+                "fixture", "class Greeting { int cancelled; }", "operator");
+        var cancelledApproved = codeSnapshots.review(org, runningTask, repository, runningSource.id(),
+                cancelledProposal.id(), cancelledProposal.replacementSha256(), "APPROVED", "reviewer");
+        codeSnapshots.saveMavenTest(org, runningTask, repository, cancelledApproved, DockerProposalTests.Result.PASSED, "tester");
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> codeSnapshots.reservePublication(org, runningTask, repository, cancelledApproved, "publisher")).getStatusCode());
+        assertNull(codeSnapshots.publication(org, runningTask, cancelledApproved).get("status"));
         intake.receive(org, "59005", "AUTO-5", "AUTO", "jira:issue_created", null, 2, "Update dashboard label",
                 "Acceptance criteria:\n- The dashboard label includes the product name");
         assertEquals(1, codeQueue.enqueue(org, repository, CodeSourceSnapshots.Provider.GEMINI));
-        UUID successfulTask = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        var successfulClaim = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        UUID successfulTask = successfulClaim.taskId();
         assertEquals("AUTO-5", db.queryForObject("SELECT issue_key FROM engineering_task WHERE organization_id = ? AND id = ?",
                 String.class, org, successfulTask));
         var successfulSource = codeSnapshots.capture(org, successfulTask, repository, recoveredSource.path(),
@@ -639,15 +757,83 @@ class PostgresWorkflowTest {
                         recoveredSource.commitSha()), recoveredSource.blobSha(), recoveredSource.content()),
                 JiraCodeProposalQueue.AUDIT_ACTOR);
         codeSnapshots.reserveModelRequest(org, successfulTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
-                CodeSourceSnapshots.Provider.GEMINI);
+                CodeSourceSnapshots.Provider.GEMINI, successfulClaim.attempt());
+        db.update("""
+                UPDATE organization_configuration SET value = 'DENY'
+                WHERE organization_id = ? AND kind = 'policies' AND name = 'GENERATE_GEMINI_CODE_PROPOSAL'
+                """, org);
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ResponseStatusException.class,
+                () -> codeSnapshots.saveAutomaticProposal(org, successfulTask, repository, successfulSource.id(),
+                        CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int forbidden; }", successfulClaim.attempt()))
+                .getStatusCode());
+        assertTrue(codeSnapshots.proposals(org, successfulTask, repository, successfulSource.id()).isEmpty());
+        db.update("""
+                UPDATE organization_configuration SET value = 'ALLOW'
+                WHERE organization_id = ? AND kind = 'policies' AND name = 'GENERATE_GEMINI_CODE_PROPOSAL'
+                """, org);
         var generated = codeSnapshots.saveAutomaticProposal(org, successfulTask, repository, successfulSource.id(),
-                CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int dashboardLabel; }");
+                CodeSourceSnapshots.Provider.GEMINI, "fixture-gemini", "class Greeting { int dashboardLabel; }", successfulClaim.attempt());
         var completedJob = codeSnapshots.automaticJob(org, successfulTask);
         assertEquals("COMPLETED", completedJob.get("status"));
         assertEquals(successfulSource.id(), completedJob.get("snapshot_id"));
         assertEquals(generated.id(), completedJob.get("proposal_id"));
         assertEquals(generated, codeSnapshots.readProposal(org, successfulTask, repository, successfulSource.id(), generated.id()));
+        var reviewedCode = codeSnapshots.review(org, successfulTask, repository, successfulSource.id(), generated.id(),
+                generated.replacementSha256(), "APPROVED", "reviewer");
+        codeSnapshots.saveMavenTest(org, successfulTask, repository, reviewedCode, DockerProposalTests.Result.PASSED, "tester");
+        UUID evidencePolicy = UUID.randomUUID();
+        db.update("""
+                INSERT INTO organization_configuration (organization_id, kind, id, name, value)
+                VALUES (?, 'policies', ?, 'REQUIRE_JIRA_ACCEPTANCE_EVIDENCE', 'ALLOW')
+                """, org, evidencePolicy);
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> codeSnapshots.reservePublication(org, successfulTask, repository, reviewedCode, "publisher")).getStatusCode());
+        assertEquals(new CodeSourceSnapshots.AcceptanceReadiness(true, 1, 0),
+                codeSnapshots.acceptanceReadiness(org, successfulTask, reviewedCode));
+        codeSnapshots.recordAcceptanceEvidence(org, successfulTask, repository, reviewedCode, 1,
+                reviewedCode.replacementSha256(), "PASS", "Dashboard label verified", "reviewer");
+        assertEquals(new CodeSourceSnapshots.AcceptanceReadiness(true, 1, 1),
+                codeSnapshots.acceptanceReadiness(org, successfulTask, reviewedCode));
+        codeSnapshots.reservePublication(org, successfulTask, repository, reviewedCode, "publisher");
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () ->
+                codeSnapshots.recordAcceptanceEvidence(org, successfulTask, repository, reviewedCode, 1,
+                        reviewedCode.replacementSha256(), "FAIL", "Evidence changed", "reviewer")).getStatusCode());
+        db.update("DELETE FROM organization_configuration WHERE organization_id = ? AND id = ?", org, evidencePolicy);
         assertEquals(2, codeSnapshots.requestQuota(org, successfulTask, repository, CodeSourceSnapshots.Provider.GEMINI).remaining());
+        intake.receive(org, "59006", "AUTO-6", "AUTO", "jira:issue_created", null, 2, "Update footer",
+                "Acceptance criteria:\n- The footer includes the product name");
+        assertEquals(1, codeQueue.enqueue(org, repository, CodeSourceSnapshots.Provider.GEMINI));
+        var interruptedClaim = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        UUID interruptedTask = interruptedClaim.taskId();
+        assertEquals(0, codeQueue.expireInterrupted(org, repository));
+        db.update("UPDATE jira_code_proposal_job SET started_at = now() - interval '11 minutes' WHERE organization_id = ? AND task_id = ?",
+                org, interruptedTask);
+        assertEquals(0, codeQueue.expireInterrupted(foreignOrg, repository));
+        assertEquals(1, codeQueue.expireInterrupted(org, repository));
+        assertEquals(0, codeQueue.expireInterrupted(org, repository));
+        var interruptedJob = codeSnapshots.automaticJob(org, interruptedTask);
+        assertEquals("QUEUED", interruptedJob.get("status"));
+        assertNotNull(interruptedJob.get("retry_available_at"));
+        assertNull(interruptedJob.get("started_at"));
+        assertNull(interruptedJob.get("finished_at"));
+        assertNull(interruptedJob.get("failure_reason"));
+        assertEquals(false, interruptedJob.get("model_request_reserved"));
+        assertEquals(false, interruptedJob.get("retry_eligible"));
+        assertTrue(codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).isEmpty());
+        db.update("UPDATE jira_code_proposal_job SET queued_at = now() WHERE organization_id = ? AND task_id = ?",
+                org, interruptedTask);
+        var retryClaim = codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).orElseThrow();
+        assertEquals(interruptedTask, retryClaim.taskId());
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class, () ->
+                codeSnapshots.reserveModelRequest(org, interruptedTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
+                        CodeSourceSnapshots.Provider.GEMINI, interruptedClaim.attempt())).getStatusCode());
+        codeSnapshots.reserveModelRequest(org, interruptedTask, repository, JiraCodeProposalQueue.AUDIT_ACTOR,
+                CodeSourceSnapshots.Provider.GEMINI, retryClaim.attempt());
+        db.update("UPDATE jira_code_proposal_job SET started_at = now() - interval '11 minutes' WHERE organization_id = ? AND task_id = ?",
+                org, interruptedTask);
+        assertEquals(1, codeQueue.expireInterrupted(org, repository));
+        assertEquals("WORKER_INTERRUPTED", codeSnapshots.automaticJob(org, interruptedTask).get("failure_reason"));
+        assertFalse(codeQueue.retryFailed(org, interruptedTask, repository, CodeSourceSnapshots.Provider.GEMINI));
         assertTrue(codeQueue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI).isEmpty());
         var proposal = seedProposal(db, org, task);
         var firstReview = reviews.request(proposal, "operator");
@@ -733,7 +919,7 @@ class PostgresWorkflowTest {
                 () -> integrationPublisher.publish(revisedProposal, revisedReviewId, "operator", fixtureGitHub, fixtureUrl))
                 .getStatusCode());
 
-        verifyJiraWriteback(db, context.getBean(JpaTransactionManager.class), revisedProposal, fixtureUrl + "/pull/42");
+        verifyJiraWriteback(db, context.getBean(JpaTransactionManager.class), context.getBean(OrganizationAudit.class), revisedProposal, fixtureUrl + "/pull/42");
 
         var publisher = new DocumentationPublisher(db, new TransactionTemplate(context.getBean(JpaTransactionManager.class)));
         db.update("""
@@ -748,7 +934,7 @@ class PostgresWorkflowTest {
         assertEquals(true, publisher.status(proposal).get("reconcile_eligible"));
     }
 
-    private static void verifyCodeSnapshots(CodeSourceSnapshots snapshots, UUID org, UUID foreignOrg, UUID task,
+    private static void verifyCodeSnapshots(JdbcTemplate db, CodeSourceSnapshots snapshots, UUID org, UUID foreignOrg, UUID task,
                                             UUID repository) {
         String path = "src/Greeting.java";
         String content = "class Greeting {}\n";
@@ -810,32 +996,110 @@ class PostgresWorkflowTest {
         assertEquals("reviewer", approved.reviewedBy());
         assertEquals(approved, snapshots.review(org, task, repository, snapshot.id(), proposal.id(),
                 proposal.replacementSha256(), "APPROVED", "reviewer"));
+        db.update("""
+                UPDATE task_code_proposal SET maven_test_status = 'PASSED', maven_test_at = now(),
+                    maven_test_by = 'legacy tester', maven_test_sha256 = replacement_sha256
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, org, task, proposal.id());
+        var legacyTest = snapshots.readProposal(org, task, repository, snapshot.id(), proposal.id()).mavenTest();
+        assertEquals("PASSED", legacyTest.status());
+        assertNull(legacyTest.commitSha());
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> snapshots.reservePublication(org, task, repository, approved, "publisher")).getStatusCode());
         var testRun = snapshots.saveMavenTest(org, task, repository, approved, DockerProposalTests.Result.PASSED, "tester");
         assertEquals("PASSED", testRun.status());
         assertEquals(snapshot.commitSha(), testRun.commitSha());
         assertEquals(proposal.replacementSha256(), testRun.replacementSha256());
         assertEquals(testRun, snapshots.readProposal(org, task, repository, snapshot.id(), proposal.id()).mavenTest());
+        db.update("""
+                UPDATE task_code_proposal SET maven_test_commit_sha = ?
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, "f".repeat(40), org, task, proposal.id());
+        assertThrows(ResponseStatusException.class,
+                () -> snapshots.reservePublication(org, task, repository, approved, "publisher"));
+        snapshots.saveMavenTest(org, task, repository, approved, DockerProposalTests.Result.PASSED, "tester");
         snapshots.reservePublication(org, task, repository, approved, "publisher");
         assertThrows(ResponseStatusException.class,
                 () -> snapshots.reservePublication(org, task, repository, approved, "publisher"));
         assertTrue(snapshots.publicationProgress(org, task, approved, new GitHubReadClient.Progress("UNCERTAIN", null, null)));
         snapshots.reservePublication(org, task, repository, approved, "publisher");
         snapshots.publicationProgress(org, task, approved, new GitHubReadClient.Progress("COMMIT_CREATED", "a".repeat(40), null));
-        snapshots.publicationProgress(org, task, approved, new GitHubReadClient.Progress("UNCERTAIN", null, null));
+        assertEquals("COMMIT_CREATED", snapshots.publication(org, task, approved).get("status"));
+        var reconcileAt = snapshots.publicationObservationStartedAt();
+        var matchingPull = new GitHubReadClient.ReconciledPull("https://github.com/example/project/pull/43",
+                new GitHubReadClient.Observation("DRAFT", "a".repeat(40)));
+        snapshots.reconcilePublication(org, task, approved, reconcileAt, matchingPull, "reconciler");
+        assertEquals("COMMIT_CREATED", snapshots.publication(org, task, approved).get("status"));
+        db.update("""
+                UPDATE task_code_proposal SET publication_at = now() - interval '3 minutes'
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, org, task, approved.id());
         assertEquals("UNCERTAIN", snapshots.publication(org, task, approved).get("status"));
         assertEquals("a".repeat(40), snapshots.publication(org, task, approved).get("commit_sha"));
         assertThrows(ResponseStatusException.class,
                 () -> snapshots.reservePublication(org, task, repository, approved, "publisher"));
         String pullRequest = "https://github.com/example/project/pull/43";
-        snapshots.reconcilePublication(org, task, approved, "b".repeat(40), pullRequest);
+        snapshots.reconcilePublication(org, task, approved, reconcileAt, new GitHubReadClient.ReconciledPull(pullRequest,
+                new GitHubReadClient.Observation("DRAFT", "b".repeat(40))), "reconciler");
         assertEquals("UNCERTAIN", snapshots.publication(org, task, approved).get("status"));
-        snapshots.reconcilePublication(org, task, approved, "a".repeat(40), pullRequest);
+        snapshots.reconcilePublication(org, task, approved, reconcileAt, matchingPull, "reconciler");
         assertEquals("POSTED", snapshots.publication(org, task, approved).get("status"));
         assertEquals(pullRequest, snapshots.publication(org, task, approved).get("pull_request"));
-        snapshots.observePublication(org, task, approved, "b".repeat(40), "MERGED");
-        assertNull(snapshots.publication(org, task, approved).get("remote_state"));
-        snapshots.observePublication(org, task, approved, "a".repeat(40), "MERGED");
-        assertEquals("MERGED", snapshots.publication(org, task, approved).get("remote_state"));
+        snapshots.reconcilePublication(org, task, approved, reconcileAt, matchingPull, "reconciler");
+        assertEquals(List.of("DRAFT"), db.queryForList("""
+                SELECT outcome FROM organization_change_event
+                WHERE organization_id = ? AND target_id = ? AND event_type = 'CODE_PUBLICATION_RECONCILED'
+                    AND actor = 'reconciler'
+                """, String.class, org, approved.id().toString()));
+        var observedAt = snapshots.publicationObservationStartedAt();
+        snapshots.observePublication(org, task, approved, "b".repeat(40), observedAt,
+                new GitHubReadClient.Observation("MERGED", "b".repeat(40)));
+        assertEquals("DRAFT", snapshots.publication(org, task, approved).get("remote_state"));
+        assertEquals("a".repeat(40), snapshots.publication(org, task, approved).get("remote_head_sha"));
+        assertNotNull(snapshots.publication(org, task, approved).get("remote_checked_at"));
+        snapshots.observePublication(org, task, approved, "a".repeat(40), observedAt,
+                new GitHubReadClient.Observation("DIVERGED", "b".repeat(40)));
+        snapshots.observePublication(org, task, approved, "a".repeat(40), observedAt.minusSeconds(1),
+                new GitHubReadClient.Observation("DRAFT", "a".repeat(40)));
+        var observation = snapshots.publication(org, task, approved);
+        assertEquals("DIVERGED", observation.get("remote_state"));
+        assertEquals("b".repeat(40), observation.get("remote_head_sha"));
+        assertEquals("a".repeat(40), observation.get("commit_sha"));
+        var checks = new com.agentcontrol.core.task.PublicationChecks(1, 0, 1, 1);
+        snapshots.observeChecks(org, task, approved, "b".repeat(40), observedAt, checks);
+        assertNull(snapshots.publication(org, task, approved).get("checks_state"));
+        snapshots.observeChecks(org, task, approved, "a".repeat(40), observedAt, checks);
+        snapshots.observeChecks(org, task, approved, "a".repeat(40), observedAt.minusSeconds(1),
+                new com.agentcontrol.core.task.PublicationChecks(1, 0, 0, 1));
+        var checkedPublication = snapshots.publication(org, task, approved);
+        assertEquals("UNSUCCESSFUL", checkedPublication.get("checks_state"));
+        assertNotNull(checkedPublication.get("checks_checked_at"));
+        var otherApproved = snapshots.review(org, task, repository, snapshot.id(), otherProvider.id(),
+                otherProvider.replacementSha256(), "APPROVED", "reviewer");
+        snapshots.saveMavenTest(org, task, repository, otherApproved, DockerProposalTests.Result.PASSED, "tester");
+        snapshots.reservePublication(org, task, repository, otherApproved, "publisher");
+        var posted = new GitHubReadClient.Progress("POSTED", "d".repeat(40), "https://github.com/example/project/pull/44");
+        assertFalse(snapshots.publicationProgress(org, task, otherApproved, posted));
+        assertFalse(snapshots.publicationProgress(org, task, otherApproved,
+                new GitHubReadClient.Progress("BRANCH_CREATED", posted.commit(), null)));
+        assertTrue(snapshots.publicationProgress(org, task, otherApproved,
+                new GitHubReadClient.Progress("COMMIT_CREATED", posted.commit(), null)));
+        assertTrue(snapshots.publicationProgress(org, task, otherApproved,
+                new GitHubReadClient.Progress("BRANCH_CREATED", posted.commit(), null)));
+        assertFalse(snapshots.publicationProgress(org, task, otherApproved,
+                new GitHubReadClient.Progress("COMMIT_CREATED", "e".repeat(40), null)));
+        assertFalse(snapshots.publicationProgress(org, task, otherApproved,
+                new GitHubReadClient.Progress("POSTED", "e".repeat(40), posted.pullRequest())));
+        assertTrue(snapshots.publicationProgress(org, task, otherApproved, posted));
+        var verifiedDraft = snapshots.publication(org, task, otherApproved);
+        assertEquals("DRAFT", verifiedDraft.get("remote_state"));
+        assertEquals(posted.commit(), verifiedDraft.get("remote_head_sha"));
+        assertNotNull(verifiedDraft.get("remote_checked_at"));
+        assertEquals(List.of("BRANCH_CREATED", "COMMIT_CREATED", "POSTED"), db.queryForList("""
+                SELECT outcome FROM organization_change_event
+                WHERE organization_id = ? AND target_id = ? AND event_type = 'CODE_PUBLICATION_PROGRESS'
+                    AND actor = 'publisher' ORDER BY outcome
+                """, String.class, org, otherProvider.id().toString()));
         assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
                 () -> snapshots.review(org, task, repository, snapshot.id(), proposal.id(),
                         proposal.replacementSha256(), "REJECTED", "reviewer")).getStatusCode());
@@ -944,26 +1208,26 @@ class PostgresWorkflowTest {
                 """, UUID.class, org, original);
         var snapshots = context.getBean(CodeSourceSnapshots.class);
         assertEquals(new CodeSourceSnapshots.RequestQuota(3, 3), snapshots.claudeQuota(org, original, repository));
-        int firstReservation = snapshots.reserveClaudeRequest(org, original, repository, "operator");
-        int secondReservation = snapshots.reserveClaudeRequest(org, exhausted, repository, "operator");
-        snapshots.reserveClaudeRequest(org, original, repository, "operator");
+        int firstReservation = snapshots.reserveClaudeRequest(org, original, repository, "operator", null);
+        int secondReservation = snapshots.reserveClaudeRequest(org, exhausted, repository, "operator", null);
+        snapshots.reserveClaudeRequest(org, original, repository, "operator", null);
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, assertThrows(ResponseStatusException.class,
-                () -> snapshots.reserveClaudeRequest(org, exhausted, repository, "operator")).getStatusCode());
+                () -> snapshots.reserveClaudeRequest(org, exhausted, repository, "operator", null)).getStatusCode());
         assertEquals(new CodeSourceSnapshots.RequestQuota(3, 0), snapshots.claudeQuota(org, exhausted, repository));
         assertEquals(new CodeSourceSnapshots.RequestQuota(3, 3), snapshots.openAiQuota(org, original, repository));
-        snapshots.reserveModelRequest(org, original, repository, "operator", CodeSourceSnapshots.Provider.OPENAI);
-        snapshots.reserveModelRequest(org, exhausted, repository, "operator", CodeSourceSnapshots.Provider.OPENAI);
-        snapshots.reserveModelRequest(org, original, repository, "operator", CodeSourceSnapshots.Provider.OPENAI);
+        snapshots.reserveModelRequest(org, original, repository, "operator", CodeSourceSnapshots.Provider.OPENAI, null);
+        snapshots.reserveModelRequest(org, exhausted, repository, "operator", CodeSourceSnapshots.Provider.OPENAI, null);
+        snapshots.reserveModelRequest(org, original, repository, "operator", CodeSourceSnapshots.Provider.OPENAI, null);
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, assertThrows(ResponseStatusException.class,
-                () -> snapshots.reserveModelRequest(org, exhausted, repository, "operator", CodeSourceSnapshots.Provider.OPENAI)).getStatusCode());
+                () -> snapshots.reserveModelRequest(org, exhausted, repository, "operator", CodeSourceSnapshots.Provider.OPENAI, null)).getStatusCode());
         assertEquals(new CodeSourceSnapshots.RequestQuota(3, 0), snapshots.openAiQuota(org, exhausted, repository));
         for (var provider : List.of(CodeSourceSnapshots.Provider.DEEPSEEK, CodeSourceSnapshots.Provider.GEMINI)) {
             assertEquals(new CodeSourceSnapshots.RequestQuota(3, 3), snapshots.requestQuota(org, original, repository, provider));
-            snapshots.reserveModelRequest(org, original, repository, "operator", provider);
-            snapshots.reserveModelRequest(org, exhausted, repository, "operator", provider);
-            snapshots.reserveModelRequest(org, original, repository, "operator", provider);
+            snapshots.reserveModelRequest(org, original, repository, "operator", provider, null);
+            snapshots.reserveModelRequest(org, exhausted, repository, "operator", provider, null);
+            snapshots.reserveModelRequest(org, original, repository, "operator", provider, null);
             assertEquals(HttpStatus.TOO_MANY_REQUESTS, assertThrows(ResponseStatusException.class,
-                    () -> snapshots.reserveModelRequest(org, exhausted, repository, "operator", provider)).getStatusCode());
+                    () -> snapshots.reserveModelRequest(org, exhausted, repository, "operator", provider, null)).getStatusCode());
             assertEquals(new CodeSourceSnapshots.RequestQuota(3, 0), snapshots.requestQuota(org, exhausted, repository, provider));
         }
         snapshots.recordClaudeUsage(org, original, firstReservation, "claude-fixture", new ClaudeCodeProposal.Usage(42, 19));
@@ -1042,17 +1306,44 @@ class PostgresWorkflowTest {
     }
 
 
-    private static void verifyJiraWriteback(JdbcTemplate db, JpaTransactionManager manager,
+    private static JiraCodeProposalQueue.Claim claimWithTwoWorkers(JiraCodeProposalQueue queue, UUID org,
+                                                                   UUID repository) throws Exception {
+        var ready = new CountDownLatch(2);
+        var go = new CountDownLatch(1);
+        java.util.concurrent.Callable<java.util.Optional<JiraCodeProposalQueue.Claim>> claim = () -> {
+            ready.countDown();
+            assertTrue(go.await(5, TimeUnit.SECONDS));
+            return queue.claim(org, repository, CodeSourceSnapshots.Provider.GEMINI);
+        };
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(claim);
+            var second = workers.submit(claim);
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            go.countDown();
+            var firstResult = first.get(10, TimeUnit.SECONDS);
+            var secondResult = second.get(10, TimeUnit.SECONDS);
+            assertNotEquals(firstResult.isPresent(), secondResult.isPresent());
+            return firstResult.or(() -> secondResult).orElseThrow();
+        }
+    }
+
+    private static void verifyJiraWriteback(JdbcTemplate db, JpaTransactionManager manager, OrganizationAudit audit,
             DocumentationPublicationReviews.Proposal proposal, String pullRequest) {
         UUID cloud = UUID.randomUUID();
         db.update("UPDATE jira_issue_inbox SET source_cloud_id = ? WHERE organization_id = ? AND issue_id = '10002'",
                 cloud, proposal.organizationId());
         var requests = new ArrayList<HttpRequest>();
         var jira = new JiraCommentClient(new ObjectMapper(), cloud, "fixture-token", request -> {
+            if ("GET".equals(request.method())) {
+                var sent = GitHubPublicationFlowTest.requestBody(requests.getLast()).path("body");
+                return new JiraCommentClient.Reply(200, new ObjectMapper().writeValueAsBytes(
+                        Map.of("id", "123457", "body", sent)));
+            }
             requests.add(request);
+            if (requests.size() == 2) return new JiraCommentClient.Reply(503, new byte[0]);
             return new JiraCommentClient.Reply(201, "{\"id\":\"123456\"}".getBytes(StandardCharsets.UTF_8));
         });
-        var writeback = new JiraWritebackApi(db, manager, fixtureOrganizationAccess(db), proposal.organizationId(), cloud, jira);
+        var writeback = new JiraWritebackApi(db, manager, fixtureOrganizationAccess(db), proposal.organizationId(), cloud, jira, audit);
         UUID org = proposal.organizationId();
         UUID task = proposal.taskId();
         UUID id = proposal.proposalId();
@@ -1078,6 +1369,8 @@ class PostgresWorkflowTest {
         assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
                 () -> writeback.post(() -> "operator", org, task, id)).getStatusCode());
         assertEquals(1, requests.size());
+        assertEquals(1, audit.page(org, "JIRA_COMMENT_REQUESTED", "operator", null, 10).events().size());
+        assertEquals(1, audit.page(org, "JIRA_COMMENT_RESULT", "operator", null, 10).events().size());
         var sent = requests.getFirst();
         assertEquals("https://api.atlassian.com/ex/jira/" + cloud + "/rest/api/3/issue/10002/comment", sent.uri().toString());
         assertEquals("POST", sent.method());
@@ -1111,10 +1404,64 @@ class PostgresWorkflowTest {
                     publication_by, publication_at)
                 VALUES (?, ?, ?, ?, 'test', 'after', ?, 'operator', 'POSTED', ?, ?, 'operator', now())
                 """, org, task, source, code, "c".repeat(64), "d".repeat(40), "https://github.com/example/project/pull/43");
+        db.update("""
+                UPDATE task_code_proposal SET publication_checks_state = 'PENDING', publication_checks_at = now()
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, org, task, code);
         assertEquals("NOT_STARTED", writeback.get(() -> "operator", org, task, code).get("status"));
-        assertEquals("POSTED", writeback.post(() -> "operator", org, task, code).get("status"));
-        assertEquals("https://github.com/example/project/pull/43", writeback.get(() -> "operator", org, task, code).get("pull_request"));
+        db.update("""
+                UPDATE task_code_proposal SET publication_remote_state = 'DIVERGED', publication_remote_at = now()
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, org, task, code);
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> writeback.post(() -> "operator", org, task, code)).getStatusCode());
+        assertEquals(1, requests.size());
+        assertEquals("NOT_STARTED", writeback.get(() -> "operator", org, task, code).get("status"));
+        db.update("""
+                UPDATE task_code_proposal SET publication_remote_state = 'DRAFT', publication_remote_at = now()
+                WHERE organization_id = ? AND task_id = ? AND id = ?
+                """, org, task, code);
+        assertEquals("UNCERTAIN", writeback.post(() -> "operator", org, task, code).get("status"));
+        var verifiedCode = writeback.verifyComment(() -> "operator", org, task, code, "123457");
+        assertEquals("POSTED", verifiedCode.get("status"));
+        assertEquals("123457", verifiedCode.get("provider_comment_id"));
+        assertThrows(org.springframework.dao.DuplicateKeyException.class, () -> db.update("""
+                UPDATE jira_result_comment SET provider_comment_id = '123457'
+                WHERE organization_id = ? AND task_id = ? AND delivery_id = ?
+                """, org, task, id));
+        db.update("UPDATE task_code_proposal SET publication_checks_state = 'SUCCESS' WHERE organization_id = ? AND task_id = ? AND id = ?",
+                org, task, code);
+        var deliveredCode = writeback.get(() -> "operator", org, task, code);
+        assertEquals("https://github.com/example/project/pull/43", deliveredCode.get("pull_request"));
+        assertEquals("d".repeat(40), deliveredCode.get("published_commit_sha"));
+        assertEquals("PENDING", deliveredCode.get("checks_state"));
+        assertNotNull(deliveredCode.get("checks_at"));
         assertEquals(2, requests.size());
+
+        String codeComment = GitHubPublicationFlowTest.requestBody(requests.getLast())
+                .at("/body/content/0/content/0/text").asText();
+        assertTrue(codeComment.contains("reviewed code proposal"));
+        assertTrue(codeComment.contains("d".repeat(40)));
+        assertTrue(codeComment.contains("PENDING"));
+
+        UUID duplicateIdentityProposal = UUID.randomUUID();
+        db.update("""
+                INSERT INTO task_code_proposal (organization_id, task_id, snapshot_id, id, model, replacement,
+                    replacement_sha256, requested_by, publication_status, publication_commit, publication_pr,
+                    publication_by, publication_at)
+                VALUES (?, ?, ?, ?, 'test', 'second change', ?, 'operator', 'POSTED', ?, ?, 'operator', now())
+                """, org, task, source, duplicateIdentityProposal, "e".repeat(64), "f".repeat(40),
+                    "https://github.com/example/project/pull/44");
+        var collision = writeback.post(() -> "operator", org, task, duplicateIdentityProposal);
+        assertEquals("POSTED", collision.get("status"));
+        assertNull(collision.get("provider_comment_id"));
+        var storedCollision = writeback.get(() -> "operator", org, task, duplicateIdentityProposal);
+        assertEquals("POSTED", storedCollision.get("status"));
+        assertNull(storedCollision.get("provider_comment_id"));
+        assertEquals(3, requests.size());
+        assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
+                () -> writeback.post(() -> "operator", org, task, duplicateIdentityProposal)).getStatusCode());
+        assertEquals(3, requests.size());
 
         db.update("DELETE FROM organization_configuration WHERE organization_id = ? AND id = ?", org, commentPolicy);
         var confirmed = writeback.get(() -> "operator", org, task, id);
